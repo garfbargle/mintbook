@@ -1,0 +1,152 @@
+"""Unit tests for MacBook10,1 Cinnamon configuration and tooling."""
+import importlib.machinery
+import importlib.util
+import os
+from pathlib import Path
+import stat
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def load_script(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+class JisKeysTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('jis_keys_mod', ROOT / 'bin' / 'jis-keys')
+
+    def test_parse_and_check_default_keymap_reports_mismatches(self):
+        sample = '\n'.join([
+            'keycode  22 = BackSpace BackSpace BackSpace BackSpace',
+            'keycode  62 = Shift_R NoSymbol Shift_R',
+            'keycode  65 = space NoSymbol space',
+            'keycode  97 =',
+            'keycode 101 = Hiragana_Katakana NoSymbol Hiragana_Katakana',
+            'keycode 102 = Muhenkan NoSymbol Muhenkan',
+            'keycode 132 =',
+        ])
+        parsed = self.mod.parse_xmodmap_pke(sample)
+        mismatches = self.mod.check_keymap(parsed)
+        self.assertEqual(len(mismatches), 3)
+        self.assertEqual({m[0] for m in mismatches}, {101, 102, 132})
+
+    def test_apply_expressions_leave_right_shift_untouched(self):
+        exprs = self.mod.build_apply_expressions()
+        self.assertEqual(exprs, [
+            'keycode 101 = space space space space',
+            'keycode 102 = space space space space',
+            'keycode 132 = BackSpace BackSpace BackSpace BackSpace',
+        ])
+        self.assertFalse(any('97' in e or 'Shift_R' in e for e in exprs))
+
+    def test_check_passes_when_applied(self):
+        sample = '\n'.join([
+            'keycode 101 = space space space space',
+            'keycode 102 = space space space space',
+            'keycode 132 = BackSpace BackSpace BackSpace BackSpace',
+        ])
+        parsed = self.mod.parse_xmodmap_pke(sample)
+        self.assertEqual(self.mod.check_keymap(parsed), [])
+
+    def test_snapshot_saved_once_and_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            snap_file = os.path.join(tmp, 'snap.json')
+            parsed = self.mod.parse_xmodmap_pke(
+                'keycode 101 = Hiragana_Katakana\nkeycode 102 = Muhenkan\nkeycode 132 =\n'
+            )
+            self.assertTrue(self.mod.save_snapshot_if_missing(parsed, path=snap_file))
+            # Second call must preserve original snapshot, not overwrite it
+            applied = self.mod.parse_xmodmap_pke(
+                'keycode 101 = space\nkeycode 102 = space\nkeycode 132 = BackSpace\n'
+            )
+            self.assertFalse(self.mod.save_snapshot_if_missing(applied, path=snap_file))
+            content = Path(snap_file).read_text(encoding='utf-8')
+            self.assertIn('Muhenkan', content)
+
+
+class CpuAppletInstallerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('cpu_applet_install_mod', ROOT / 'bin' / 'cpu-applet-install')
+
+    def test_add_and_remove_applet_entry_idempotent(self):
+        initial = [
+            'panel1:left:0:menu@cinnamon.org:0',
+            'panel1:right:0:systray@cinnamon.org:3',
+            'panel1:right:1:network@cinnamon.org:7',
+            'panel1:right:2:sound@cinnamon.org:8',
+            'panel1:right:3:power@cinnamon.org:9',
+        ]
+        added, changed = self.mod.add_applet_entry(initial)
+        self.assertTrue(changed)
+        self.assertTrue(any(':mintbook-cpu@garfbargle:10' in item for item in added))
+
+        # Idempotent second add
+        added_again, changed_again = self.mod.add_applet_entry(added)
+        self.assertFalse(changed_again)
+        self.assertEqual(added, added_again)
+
+        # Clean removal
+        removed, removed_changed = self.mod.remove_applet_entry(added)
+        self.assertTrue(removed_changed)
+        self.assertFalse(any('mintbook-cpu@garfbargle' in item for item in removed))
+
+
+class ConfigAndSleepHookTests(unittest.TestCase):
+    def test_libinput_quirks_cover_keyboard_and_pad(self):
+        text = (ROOT / 'config/libinput/local-overrides.quirks').read_text(encoding='utf-8')
+        self.assertIn('MatchName=Apple SPI Keyboard', text)
+        self.assertIn('AttrKeyboardIntegration=internal', text)
+        self.assertIn('MatchName=Apple SPI Touchpad', text)
+        self.assertIn('AttrSizeHint=112x69', text)
+
+    def test_wireplumber_softvol_matches_macbook10_1_card(self):
+        text = (ROOT / 'config/wireplumber/51-macbook-cs4208-softvol.lua').read_text(encoding='utf-8')
+        self.assertIn('alsa_card.pci-0000_00_1f.3', text)
+        self.assertIn('["api.alsa.soft-mixer"] = true', text)
+
+    def test_sleep_hook_enforces_nvme_d3cold_zero(self):
+        hook = ROOT / 'config/systemd/system-sleep/macbook10-1-sleep'
+        self.assertTrue(bool(hook.stat().st_mode & stat.S_IXUSR))
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_d3cold = Path(tmp) / 'd3cold_allowed'
+            fake_d3cold.write_text('1\n', encoding='utf-8')
+            fake_state = Path(tmp) / 'state'
+            env = dict(os.environ)
+            env['MACBOOK10_1_NVME_D3COLD'] = str(fake_d3cold)
+            env['MACBOOK10_1_WIFI_STATE_DIR'] = str(fake_state)
+            res = subprocess.run(
+                [str(hook), 'pre', 'suspend'],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(res.returncode, 0)
+            self.assertEqual(fake_d3cold.read_text(encoding='utf-8').strip(), '0')
+
+    def test_shell_scripts_pass_syntax_check(self):
+        for rel in (
+            'bin/system-install',
+            'bin/audio-install',
+            'config/systemd/system-sleep/macbook10-1-sleep',
+        ):
+            res = subprocess.run(['bash', '-n', str(ROOT / rel)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f'{rel}: {res.stderr}')
+
+    def test_applet_metadata_valid_json(self):
+        import json
+        meta = json.loads(
+            (ROOT / 'applet/mintbook-cpu@garfbargle/metadata.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(meta['uuid'], 'mintbook-cpu@garfbargle')
+
+
+if __name__ == '__main__':
+    unittest.main()

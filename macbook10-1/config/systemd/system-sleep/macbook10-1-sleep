@@ -1,0 +1,97 @@
+#!/bin/sh
+# Sleep reliability hook for MacBook10,1:
+# 1. Re-assert d3cold_allowed=0 on the Apple S3X NVMe controller (0000:01:00.0)
+#    before every suspend/hibernate so nothing re-enables D3cold and breaks wake.
+# 2. Keep Broadcom BCM4350 Wi-Fi (brcmfmac) healthy across sleep:
+#    - On hibernate: unload before and reload after.
+#    - On suspend: if Wi-Fi was connected before sleep and does not reconnect
+#      within 25s after resume, reload brcmfmac in a detached transient unit.
+#
+# Installed to /usr/lib/systemd/system-sleep/macbook10-1-sleep.
+# Undo: delete /usr/lib/systemd/system-sleep/macbook10-1-sleep.
+
+NVME_D3COLD=${MACBOOK10_1_NVME_D3COLD:-/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed}
+STATE_DIR=${MACBOOK10_1_WIFI_STATE_DIR:-/run/macbook10-1}
+CONNECTED_FLAG="$STATE_DIR/brcmfmac-was-connected"
+RECOVER_TIMEOUT=${MACBOOK10_1_WIFI_RECOVER_TIMEOUT:-25}
+RECOVER_UNIT=macbook10-1-wifi-recover
+
+wifi_connected() {
+  nmcli -t -f TYPE,STATE device status 2>/dev/null | grep -qx 'wifi:connected'
+}
+
+load_brcmfmac() {
+  modprobe brcmfmac_wcc 2>/dev/null
+  modprobe brcmfmac
+}
+
+disable_nvme_d3cold() {
+  if [ -w "$NVME_D3COLD" ]; then
+    echo 0 > "$NVME_D3COLD"
+  fi
+}
+
+if [ "${1:-}" = --recover ]; then
+  i=0
+  while [ "$i" -lt "$RECOVER_TIMEOUT" ]; do
+    if wifi_connected; then
+      rm -f "$CONNECTED_FLAG"
+      echo "macbook10-1-sleep: Wi-Fi reconnected after ${i}s; no reload needed"
+      exit 0
+    fi
+    sleep 1
+    i=$((i + 1))
+  done
+
+  echo "macbook10-1-sleep: Wi-Fi not back after ${i}s; reloading brcmfmac" >&2
+  for m in brcmfmac_wcc brcmfmac; do
+    grep -q "^$m " /proc/modules && timeout 20 modprobe -r "$m"
+  done
+  load_brcmfmac
+  if grep -q '^brcmfmac ' /proc/modules; then
+    echo "macbook10-1-sleep: brcmfmac reloaded after resume"
+  else
+    echo "macbook10-1-sleep: brcmfmac NOT reloaded after resume" >&2
+  fi
+  rm -f "$CONNECTED_FLAG"
+  exit 0
+fi
+
+case "${2:-}" in
+  hibernate|hybrid-sleep)  leg=hibernate ;;
+  suspend-then-hibernate)  leg=${SYSTEMD_SLEEP_ACTION:-} ;;
+  suspend)                 leg=suspend ;;
+  *)                       exit 0 ;;
+esac
+
+case "${1:-}" in
+  pre)
+    disable_nvme_d3cold
+    if [ "$leg" = hibernate ]; then
+      for m in brcmfmac_wcc brcmfmac; do
+        grep -q "^$m " /proc/modules && modprobe -r "$m"
+      done
+    else
+      mkdir -p "$STATE_DIR"
+      if wifi_connected; then
+        : > "$CONNECTED_FLAG"
+      else
+        rm -f "$CONNECTED_FLAG"
+      fi
+    fi
+    ;;
+  post)
+    disable_nvme_d3cold
+    if [ "$leg" = hibernate ]; then
+      load_brcmfmac
+    elif [ -e "$CONNECTED_FLAG" ]; then
+      systemd-run --no-block --collect --quiet \
+        --unit="$RECOVER_UNIT" \
+        --description="MacBook10,1 brcmfmac Wi-Fi recovery after suspend" \
+        --service-type=oneshot \
+        "$0" --recover \
+        || echo "macbook10-1-sleep: could not start Wi-Fi recovery unit" >&2
+    fi
+    ;;
+esac
+exit 0

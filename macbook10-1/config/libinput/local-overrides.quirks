@@ -1,0 +1,24 @@
+# libinput local overrides for MacBook10,1 (applespi).
+# Installed to /etc/libinput/local-overrides.quirks — loaded last and preserved
+# across package upgrades.
+#
+# Undo: delete /etc/libinput/local-overrides.quirks and log out once.
+
+# applespi reports the built-in keyboard as Bus=001c Vendor=0000 Product=0000.
+# Stock /usr/share/libinput/50-system-apple.quirks matches MatchVendor=0x05AC
+# for [Apple Internal Keyboard (SPI)], so it never fires. Without
+# AttrKeyboardIntegration=internal, libinput treats the keyboard as external
+# and Disable-While-Typing is a no-op even when enabled in Cinnamon/xinput.
+[Apple SPI Keyboard]
+MatchName=Apple SPI Keyboard
+MatchUdevType=keyboard
+AttrKeyboardIntegration=internal
+
+# udev measures the MacBook10,1 trackpad as 112x69 mm, whereas libinput's stock
+# applespi quirk uses AttrSizeHint=104x75. Correct the millimetre hint so palm
+# size thresholds map to actual physical dimensions.
+[Apple SPI Touchpad]
+MatchName=Apple SPI Touchpad
+MatchBus=spi
+MatchVendor=0x06CB
+AttrSizeHint=112x69

@@ -1,0 +1,11 @@
+[Unit]
+Description=Disable PCIe D3cold on Apple S3X NVMe controller (MacBook10,1 S3 wake fix)
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -w /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed ]; then echo 0 > /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed; fi'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

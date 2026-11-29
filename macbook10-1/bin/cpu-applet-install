@@ -1,0 +1,182 @@
+#!/usr/bin/env python3
+"""Install (or uninstall) the MacBook10,1 Cinnamon CPU Activity Graph applet.
+
+Installs completely standalone copies into the user's home directory (no sudo,
+no runtime dependency on this git checkout):
+  - ~/.local/share/cinnamon/applets/mintbook-cpu@garfbargle/
+  - ~/.local/lib/macbook10-1-cpu/{mintbook_cpu,mintbook_appcolor,mintbook_keys,mintbook_instance}.py
+  - ~/.local/bin/macbook10-1-cpu-sample
+  - ~/.local/bin/macbook10-1-cpu-menu
+  - Adds mintbook-cpu@garfbargle to org.cinnamon enabled-applets (panel1:right)
+
+Usage:
+  cpu-applet-install
+  cpu-applet-install --uninstall
+"""
+import argparse
+import ast
+import os
+import shutil
+import subprocess
+import sys
+
+UUID = 'mintbook-cpu@garfbargle'
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+ROOT_DIR = os.path.realpath(os.path.join(SCRIPT_DIR, '..'))
+SHARED_DIR = os.path.realpath(os.path.join(ROOT_DIR, '..', 'macbook8-1', 'bin'))
+
+APPLET_SRC = os.path.join(ROOT_DIR, 'applet', UUID)
+APPLET_DST = os.path.expanduser(f'~/.local/share/cinnamon/applets/{UUID}')
+LIB_DST = os.path.expanduser('~/.local/lib/macbook10-1-cpu')
+BIN_DST = os.path.expanduser('~/.local/bin')
+
+SHARED_LIBS = (
+    'mintbook_cpu.py',
+    'mintbook_appcolor.py',
+    'mintbook_keys.py',
+    'mintbook_instance.py',
+)
+
+
+def gsettings_get_applets():
+    raw = subprocess.run(
+        ['gsettings', 'get', 'org.cinnamon', 'enabled-applets'],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    if raw.startswith('@as '):
+        raw = raw[4:]
+    return list(ast.literal_eval(raw))
+
+
+def gsettings_set_applets(entries):
+    formatted = '[' + ', '.join(repr(item) for item in entries) + ']'
+    subprocess.run(
+        ['gsettings', 'set', 'org.cinnamon', 'enabled-applets', formatted],
+        check=True,
+    )
+
+
+def add_applet_entry(entries, uuid=UUID):
+    """Insert uuid on panel1:right ahead of sound/power/calendar if not present."""
+    if any(f':{uuid}:' in item for item in entries):
+        return list(entries), False
+
+    max_id = 0
+    for item in entries:
+        parts = item.split(':')
+        if parts and parts[-1].isdigit():
+            max_id = max(max_id, int(parts[-1]))
+    next_id = max_id + 1
+
+    right_entries = []
+    other_entries = []
+    for item in entries:
+        parts = item.split(':')
+        if len(parts) == 5 and parts[0] == 'panel1' and parts[1] == 'right':
+            right_entries.append((int(parts[2]), parts[3], parts[4]))
+        else:
+            other_entries.append(item)
+
+    right_entries.sort(key=lambda r: r[0])
+    insert_idx = len(right_entries)
+    for idx, (_pos, name, _iid) in enumerate(right_entries):
+        if name in ('network@cinnamon.org', 'sound@cinnamon.org', 'power@cinnamon.org'):
+            insert_idx = idx
+            break
+    right_entries.insert(insert_idx, (insert_idx, uuid, str(next_id)))
+
+    rebuilt_right = [
+        f'panel1:right:{i}:{name}:{iid}'
+        for i, (_old, name, iid) in enumerate(right_entries)
+    ]
+    return other_entries + rebuilt_right, True
+
+
+def remove_applet_entry(entries, uuid=UUID):
+    filtered = [item for item in entries if f':{uuid}:' not in item]
+    return filtered, len(filtered) != len(entries)
+
+
+def reload_cinnamon_applet(uuid=UUID):
+    try:
+        subprocess.run(
+            [
+                'dbus-send', '--session', '--dest=org.Cinnamon',
+                '--type=method_call', '/org/Cinnamon',
+                'org.Cinnamon.ReloadXlet',
+                f'string:{uuid}', 'string:APPLET',
+            ],
+            capture_output=True, text=True, timeout=3,
+        )
+    except Exception:
+        pass
+
+
+def do_install():
+    os.makedirs(LIB_DST, exist_ok=True)
+    os.makedirs(BIN_DST, exist_ok=True)
+
+    for lib in SHARED_LIBS:
+        src = os.path.join(SHARED_DIR, lib)
+        shutil.copy2(src, os.path.join(LIB_DST, lib))
+
+    for src_name, dst_name in (
+        ('cpu-sample', 'macbook10-1-cpu-sample'),
+        ('cpu-menu', 'macbook10-1-cpu-menu'),
+    ):
+        src = os.path.join(SCRIPT_DIR, src_name)
+        dst = os.path.join(BIN_DST, dst_name)
+        shutil.copy2(src, dst)
+        os.chmod(dst, 0o755)
+
+    if os.path.exists(APPLET_DST):
+        shutil.rmtree(APPLET_DST)
+    shutil.copytree(APPLET_SRC, APPLET_DST)
+
+    # Seed initial samples immediately so the graph has data right away
+    subprocess.run([os.path.join(BIN_DST, 'macbook10-1-cpu-sample')],
+                   capture_output=True, text=True)
+
+    entries = gsettings_get_applets()
+    updated, changed = add_applet_entry(entries, UUID)
+    if changed:
+        gsettings_set_applets(updated)
+    reload_cinnamon_applet(UUID)
+
+    print(f'Installed Cinnamon applet: {APPLET_DST}')
+    print(f'Installed helpers: {BIN_DST}/macbook10-1-cpu-{{sample,menu}}')
+    print('Enabled in Cinnamon panel1:right.')
+    return 0
+
+
+def do_uninstall():
+    try:
+        entries = gsettings_get_applets()
+        updated, changed = remove_applet_entry(entries, UUID)
+        if changed:
+            gsettings_set_applets(updated)
+    except Exception:
+        pass
+
+    if os.path.exists(APPLET_DST):
+        shutil.rmtree(APPLET_DST)
+    if os.path.exists(LIB_DST):
+        shutil.rmtree(LIB_DST)
+    for name in ('macbook10-1-cpu-sample', 'macbook10-1-cpu-menu'):
+        p = os.path.join(BIN_DST, name)
+        if os.path.exists(p):
+            os.remove(p)
+
+    print('Uninstalled MacBook10,1 Cinnamon CPU Activity Graph applet.')
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Install/uninstall Cinnamon CPU applet')
+    parser.add_argument('--uninstall', action='store_true')
+    args = parser.parse_args(argv)
+    return do_uninstall() if args.uninstall else do_install()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

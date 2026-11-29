@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Read-only system health check for MacBook10,1 on Linux Mint 22.3 Cinnamon.
+
+No sudo required. Checks palm rejection, NVMe D3cold sleep fix, CS4208 audio,
+Bluetooth, JIS->US keyboard mapping, Cinnamon CPU applet, zram, HiDPI, and
+battery/thermals.
+"""
+import os
+import re
+import subprocess
+import sys
+
+PASS = 'PASS'
+WARN = 'WARN'
+FAIL = 'FAIL'
+
+
+def read_text(path, default=''):
+    try:
+        with open(path, encoding='utf-8', errors='replace') as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def run_cmd(cmd, timeout=3):
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return res.returncode, res.stdout.strip(), res.stderr.strip()
+    except Exception as e:
+        return 127, '', str(e)
+
+
+def collect_checks():
+    results = []
+
+    def add(section, name, status, detail):
+        results.append((section, name, status, detail))
+
+    # --- Identity ---
+    model = read_text('/sys/class/dmi/id/product_name', 'unknown')
+    kernel = os.uname().release
+    add('System', 'Hardware model', PASS if model == 'MacBook10,1' else WARN,
+        f'{model} · kernel {kernel}')
+
+    # --- Palm Rejection ---
+    quirk_path = '/etc/libinput/local-overrides.quirks'
+    quirk_text = read_text(quirk_path)
+    if 'AttrKeyboardIntegration=internal' in quirk_text:
+        add('Input', 'libinput DWT quirk file', PASS, quirk_path)
+    else:
+        add('Input', 'libinput DWT quirk file', FAIL, f'missing {quirk_path}')
+
+    rc, out, _ = run_cmd(['libinput', 'quirks', 'list', '/dev/input/event4'])
+    if rc == 0 and 'AttrKeyboardIntegration=internal' in out:
+        add('Input', 'Keyboard marked internal', PASS, 'AttrKeyboardIntegration=internal')
+    elif rc == 127:
+        add('Input', 'Keyboard marked internal', WARN, 'libinput-tools not installed')
+    else:
+        add('Input', 'Keyboard marked internal', WARN,
+            out.splitlines()[0] if out else 'check event device or relog')
+
+    # --- JIS -> US Keyboard ---
+    rc, out, _ = run_cmd(['xmodmap', '-pke'])
+    if rc == 0:
+        found = {}
+        for line in out.splitlines():
+            m = re.match(r'^\s*keycode\s+(101|102|132)\s*=\s*(.*)$', line)
+            if m:
+                syms = m.group(2).split()
+                found[int(m.group(1))] = syms[0] if syms else '(unbound)'
+        ok = (found.get(101) == 'space'
+              and found.get(102) == 'space'
+              and found.get(132) == 'BackSpace')
+        add('Keyboard', 'JIS -> US keymap', PASS if ok else WARN,
+            f"102(Eisu)={found.get(102, '?')} 101(Kana)={found.get(101, '?')} 132(Yen)={found.get(132, '?')}")
+    else:
+        add('Keyboard', 'JIS -> US keymap', WARN, 'no X11 display / xmodmap unavailable')
+
+    # --- Sleep / Wake ---
+    d3cold = read_text('/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed')
+    add('Sleep', 'NVMe d3cold_allowed', PASS if d3cold == '0' else FAIL,
+        f'0000:01:00.0 d3cold_allowed={d3cold or "missing"} (want 0)')
+
+    svc_exists = os.path.exists('/etc/systemd/system/macbook10-1-nvme-sleep.service')
+    hook_exists = os.access('/usr/lib/systemd/system-sleep/macbook10-1-sleep', os.X_OK)
+    add('Sleep', 'Boot service & sleep hook',
+        PASS if (svc_exists and hook_exists) else WARN,
+        f'service={"yes" if svc_exists else "no"}, sleep-hook={"yes" if hook_exists else "no"}')
+
+    # --- Audio ---
+    rc, mod_path, _ = run_cmd(['modinfo', '-n', 'snd_hda_codec_cs420x'])
+    if rc == 0 and '/updates/' in mod_path:
+        add('Audio', 'CS4208 DKMS driver', PASS, mod_path)
+    else:
+        add('Audio', 'CS4208 DKMS driver', FAIL,
+            f'stock in-tree module ({mod_path or "unknown"}) — speakers silent')
+
+    wp_lua = '/etc/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua'
+    wp_text = read_text(wp_lua)
+    add('Audio', 'WirePlumber softvol rule',
+        PASS if 'api.alsa.soft-mixer' in wp_text else FAIL,
+        wp_lua if wp_text else f'missing {wp_lua}')
+
+    # --- Bluetooth ---
+    hci_exists = os.path.exists('/sys/class/bluetooth/hci0')
+    add('Wireless', 'Bluetooth adapter (hci0)', PASS if hci_exists else FAIL,
+        'present (BCM4350 UART on serial1-0)' if hci_exists else 'missing')
+
+    # --- Cinnamon CPU Applet ---
+    applet_js = os.path.expanduser(
+        '~/.local/share/cinnamon/applets/mintbook-cpu@garfbargle/applet.js')
+    rc, enabled, _ = run_cmd(['gsettings', 'get', 'org.cinnamon', 'enabled-applets'])
+    applet_ok = os.path.exists(applet_js) and 'mintbook-cpu@garfbargle' in enabled
+    add('Desktop', 'Cinnamon CPU graph applet', PASS if applet_ok else WARN,
+        'installed & enabled' if applet_ok else 'not installed or not enabled')
+
+    greeter_text = read_text('/etc/lightdm/slick-greeter.conf')
+    add('Desktop', 'Login screen HiDPI',
+        PASS if re.search(r'(?m)^\s*enable-hidpi\s*=\s*on\b', greeter_text) else WARN,
+        'enable-hidpi=on' if 'enable-hidpi=on' in greeter_text else 'not set in slick-greeter.conf')
+
+    # --- Memory / Zram ---
+    swaps = read_text('/proc/swaps')
+    add('System', 'Zram swap', PASS if '/dev/zram' in swaps else WARN,
+        'active' if '/dev/zram' in swaps else 'not active (disk swapfile only)')
+
+    # --- Battery & Thermals ---
+    cap_now = read_text('/sys/class/power_supply/BAT0/charge_now')
+    cap_full = read_text('/sys/class/power_supply/BAT0/charge_full')
+    cap_des = read_text('/sys/class/power_supply/BAT0/charge_full_design')
+    if cap_now.isdigit() and cap_full.isdigit() and int(cap_full) > 0:
+        pct = 100.0 * int(cap_now) / int(cap_full)
+        health = 100.0 * int(cap_full) / int(cap_des) if cap_des.isdigit() and int(cap_des) else 0
+        add('Power', 'Battery', PASS, f'{pct:.0f}% charged · {health:.0f}% design health')
+
+    return results
+
+
+def main():
+    rows = collect_checks()
+    counts = {PASS: 0, WARN: 0, FAIL: 0}
+    last_section = None
+    for section, name, status, detail in rows:
+        counts[status] += 1
+        if section != last_section:
+            if last_section is not None:
+                print()
+            print(f'[{section}]')
+            last_section = section
+        print(f'  {status:4s}  {name:28s}  {detail}')
+    print(f'\nSummary: {counts[PASS]} passed, {counts[WARN]} notes, {counts[FAIL]} failed')
+    return 1 if counts[FAIL] else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

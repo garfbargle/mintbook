@@ -1,0 +1,6 @@
+{
+  "uuid": "mintbook-cpu@garfbargle",
+  "name": "CPU Activity Graph",
+  "description": "Fading CPU sparkline with app-colored per-process bands and click-to-inspect glass popup",
+  "max-instances": 1
+}

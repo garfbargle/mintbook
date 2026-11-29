@@ -1,0 +1,70 @@
+# Mintbook — MacBook10,1 (Mid 2017 · Cinnamon)
+
+<p align="center">
+  <strong>MacBook10,1</strong> · Mid 2017 · fanless Core i7-7Y75 · 16 GB RAM · 2304 × 1440<br>
+  Linux Mint 22.3 (Zena) · Cinnamon 6.6 · kernel 7.0 (HWE)
+</p>
+
+Hardware fixes, Japanese (JIS) touch-typing key mapping, and a native Cinnamon panel CPU activity graph for the 2017 12-inch Retina MacBook (`MacBook10,1`).
+
+Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook10,1 + Cinnamon works far better out of the box** — Bluetooth (`hci0`), SPI keyboard/trackpad boot, VA-API hardware video decode (`iHD`), HiDPI scaling, and standard UEFI GRUB all work natively without DSDT overrides, DMA blacklists, or a custom XFCE theme stack. This directory only adds the fixes that actually matter on this machine.
+
+---
+
+## What this fixes
+
+| Area | Symptom on stock Mint 22.3 | Fix in `macbook10-1/` |
+|---|---|---|
+| **Palm rejection** | `Apple SPI Keyboard` reports `Vendor=0000`, so libinput's stock `MatchVendor=0x05AC` quirk never fires and Disable-While-Typing is a no-op | [`config/libinput/local-overrides.quirks`](config/libinput/local-overrides.quirks) marks keyboard internal + sets pad `112×69 mm` |
+| **Wake from sleep** | Apple S3X NVMe (`0000:01:00.0`) enters PCIe `D3cold` in S3 and hangs on resume (0/4 deep suspends resumed cleanly; unlock prompt never appeared) | [`macbook10-1-nvme-sleep.service`](config/systemd/macbook10-1-nvme-sleep.service) + [`macbook10-1-sleep`](config/systemd/system-sleep/macbook10-1-sleep) keep `d3cold_allowed=0` and guard `brcmfmac` Wi-Fi |
+| **Internal speakers** | Cirrus `CS4208` (`106b:6600`) leaves digital speaker amp (`0x0a` → `0x1d`) uninitialized; speakers silent | [`bin/audio-install`](bin/audio-install) builds upstream `leifliddy/macbook12-audio-driver` via DKMS (Ubuntu HWE 7.0) + WirePlumber 0.4 soft-mixer Lua rule |
+| **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
+| **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
+| **Polish** | Tiny 1× login box on 2304×1440; 2 GB disk swapfile only | `enable-hidpi=on` in `slick-greeter.conf` + `zstd` zram swap (`ram / 2`) |
+
+---
+
+## Install
+
+### User-space (no root required)
+
+```bash
+# 1. JIS -> US touch-typing keymap (Eisu/Kana -> Space, Yen -> BackSpace)
+macbook10-1/bin/jis-keys apply
+
+# 2. Native Cinnamon CPU Activity Graph applet + glass process popup
+macbook10-1/bin/cpu-applet-install
+```
+
+### System fixes (root via `sudo` or GUI `pkexec`)
+
+```bash
+# Palm rejection, NVMe D3cold sleep fix, Wi-Fi wake hook, zram, login HiDPI
+sudo macbook10-1/bin/system-install
+
+# Internal speakers (CS4208 DKMS driver + WirePlumber 0.4 softvol)
+sudo macbook10-1/bin/audio-install
+```
+
+Log out once for palm rejection (`libinput` quirk) to take effect, and reboot once to load the CS4208 speaker DKMS module.
+
+### Verify
+
+```bash
+macbook10-1/bin/doctor
+```
+
+---
+
+## Undo
+
+Every change is cleanly reversible:
+
+```bash
+macbook10-1/bin/jis-keys revert
+macbook10-1/bin/cpu-applet-install --uninstall
+sudo macbook10-1/bin/system-install --uninstall
+sudo macbook10-1/bin/audio-install --uninstall
+```
+
+See [docs/hardware.md](docs/hardware.md) for measured hardware details and differences from `MacBook8,1`.
