@@ -1,0 +1,139 @@
+#!/usr/bin/env bash
+# Install (or uninstall) internal speaker audio on MacBook10,1 (CS4208, SSID 106b:6600):
+#   1. Pre-stages exact Ubuntu HWE kernel source files from Launchpad if
+#      archive.ubuntu.com has already rotated past the running kernel version
+#   2. Builds and installs leifliddy/macbook12-audio-driver via DKMS
+#   3. Installs WirePlumber 0.4 soft-mixer Lua rule so volume controls speakers
+#   4. Unmutes ALSA Master to 100% and saves mixer state
+#
+# Run as root (sudo or pkexec). Reboot after install to load the new DKMS module.
+# Undo: `sudo macbook10-1/bin/audio-install --uninstall`
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+
+_calling_home() {
+  local user=""
+  if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+    user="$SUDO_USER"
+  elif [ -n "${PKEXEC_UID:-}" ] && [ "${PKEXEC_UID}" != "0" ]; then
+    user=$(id -nu "$PKEXEC_UID" 2>/dev/null || true)
+  fi
+  if [ -n "$user" ]; then
+    getent passwd "$user" | cut -d: -f6
+  fi
+}
+
+_USER_HOME=$(_calling_home)
+DRIVER_DIR="${MACBOOK12_AUDIO_DIR:-${_USER_HOME:+${_USER_HOME}/src/macbook12-audio-driver}}"
+DRIVER_DIR="${DRIVER_DIR:-/usr/local/src/macbook12-audio-driver}"
+DRIVER_REPO="https://github.com/leifliddy/macbook12-audio-driver.git"
+CACHE_DIR="/var/cache/macbook12-audio-driver"
+
+WP_SRC="$ROOT_DIR/config/wireplumber/51-macbook-cs4208-softvol.lua"
+WP_DST="/etc/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "ERROR: run as root (sudo or pkexec)." >&2
+  exit 1
+fi
+
+stage_ubuntu_hwe_from_launchpad() {
+  local krel src_pkg src_ver upstream_ver dsc_name archive_url lp_base orig_name diff_name
+  krel=$(uname -r)
+  read -r src_pkg src_ver < <(
+    dpkg-query -W -f='${source:Package} ${source:Version}\n' "linux-headers-${krel}" 2>/dev/null || true
+  )
+  if [[ ! "${src_pkg:-}" =~ ^linux-hwe-[0-9.]+$ ]] || [ -z "${src_ver:-}" ]; then
+    return 0
+  fi
+
+  dsc_name="${src_pkg}_${src_ver}.dsc"
+  mkdir -p "$CACHE_DIR"
+  if [ -f "$CACHE_DIR/$dsc_name" ]; then
+    return 0
+  fi
+
+  archive_url="https://archive.ubuntu.com/ubuntu/pool/main/l/${src_pkg}/${dsc_name}"
+  if curl --fail --silent --head --location "$archive_url" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  echo "==> ${dsc_name} rotated off archive.ubuntu.com; staging exact HWE source from Launchpad"
+  lp_base="https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/${src_pkg}/${src_ver}"
+  curl --fail --location --retry 3 --silent --show-error \
+    -o "$CACHE_DIR/${dsc_name}.part" "${lp_base}/${dsc_name}"
+  mv "$CACHE_DIR/${dsc_name}.part" "$CACHE_DIR/${dsc_name}"
+
+  upstream_ver="${src_ver%%-*}"
+  orig_name="${src_pkg}_${upstream_ver}.orig.tar.gz"
+  diff_name="${src_pkg}_${src_ver}.diff.gz"
+
+  for fname in "$orig_name" "$diff_name"; do
+    if [ ! -f "$CACHE_DIR/$fname" ]; then
+      echo "    downloading $fname"
+      curl --fail --location --retry 3 --silent --show-error \
+        -o "$CACHE_DIR/${fname}.part" "${lp_base}/${fname}"
+      mv "$CACHE_DIR/${fname}.part" "$CACHE_DIR/${fname}"
+    fi
+  done
+}
+
+do_install() {
+  if [ ! -d "$DRIVER_DIR" ]; then
+    echo "==> Cloning $DRIVER_REPO -> $DRIVER_DIR"
+    mkdir -p "$(dirname "$DRIVER_DIR")"
+    git clone --depth 1 "$DRIVER_REPO" "$DRIVER_DIR"
+  fi
+
+  stage_ubuntu_hwe_from_launchpad
+
+  # Clean up any previously failed partial DKMS registration before reinstalling
+  if dkms status 2>/dev/null | grep -q '^macbook12-audio-driver/'; then
+    dkms remove -m macbook12-audio-driver -v 0.1 --all >/dev/null 2>&1 || true
+  fi
+
+  echo "==> Installing macbook12-audio-driver via DKMS (for kernel $(uname -r))"
+  (
+    cd "$DRIVER_DIR"
+    ./install.cirrus.driver.sh -i
+  )
+
+  echo "==> Installing WirePlumber 0.4 soft-mixer rule -> $WP_DST"
+  install -d -m 755 /etc/wireplumber/main.lua.d
+  install -m 644 "$WP_SRC" "$WP_DST"
+
+  echo "==> Pinning ALSA hardware Master amp to 100% unmuted"
+  amixer -c 0 sset Master 100% unmute >/dev/null 2>&1 || true
+  alsactl store >/dev/null 2>&1 || true
+
+  echo "==> Checking installed module path:"
+  modinfo -n snd_hda_codec_cs420x || true
+  echo "Done. Reboot to load the DKMS CS4208 speaker driver."
+}
+
+do_uninstall() {
+  echo "==> Removing WirePlumber soft-mixer rule"
+  rm -f "$WP_DST"
+  if [ -x "$DRIVER_DIR/install.cirrus.driver.sh" ]; then
+    echo "==> Uninstalling macbook12-audio-driver DKMS module"
+    (
+      cd "$DRIVER_DIR"
+      ./install.cirrus.driver.sh -u
+    )
+  else
+    echo "NOTE: $DRIVER_DIR not found; remove DKMS module manually with dkms remove." >&2
+  fi
+  echo "Reverted. Reboot to return to the in-tree snd_hda_codec_cs420x module."
+}
+
+case "${1:-}" in
+  --uninstall) do_uninstall ;;
+  ""|--install) do_install ;;
+  *)
+    echo "Usage: $0 [--install|--uninstall]" >&2
+    exit 2
+    ;;
+esac

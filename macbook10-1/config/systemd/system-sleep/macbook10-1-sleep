@@ -1,0 +1,66 @@
+#!/bin/sh
+# Sleep reliability hook for MacBook10,1:
+# 1. Re-assert d3cold_allowed=0 on the Apple S3X NVMe controller (0000:01:00.0)
+#    before and after every sleep cycle so S3 wake stays reliable.
+# 2. Unload Broadcom BCM4350 Wi-Fi (brcmfmac_wcc + brcmfmac) before S3/hibernate
+#    and reload it on resume. Leaving brcmfmac loaded across S3 leaves the chip
+#    wedged after wake (brcmf_msgbuf_query_dcmd timeouts / commonring -12) and
+#    causes the next suspend to abort in brcmf_pcie_pm_enter_D3 (-5).
+#
+# Installed to /usr/lib/systemd/system-sleep/macbook10-1-sleep.
+# Undo: delete /usr/lib/systemd/system-sleep/macbook10-1-sleep.
+
+NVME_D3COLD=${MACBOOK10_1_NVME_D3COLD:-/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed}
+PROC_MODULES=${MACBOOK10_1_PROC_MODULES:-/proc/modules}
+MODPROBE=${MACBOOK10_1_MODPROBE:-modprobe}
+
+disable_nvme_d3cold() {
+  if [ -w "$NVME_D3COLD" ]; then
+    echo 0 > "$NVME_D3COLD"
+  fi
+}
+
+mod_loaded() {
+  [ -r "$PROC_MODULES" ] && grep -q "^$1 " "$PROC_MODULES"
+}
+
+unload_brcmfmac() {
+  # brcmfmac_wcc holds a reference on brcmfmac, so unload it first.
+  for m in brcmfmac_wcc brcmfmac; do
+    if mod_loaded "$m"; then
+      timeout 15 "$MODPROBE" -r "$m" || true
+    fi
+  done
+  if mod_loaded brcmfmac; then
+    echo "macbook10-1-sleep: warning: brcmfmac still loaded before $1" >&2
+  else
+    echo "macbook10-1-sleep: pre $1: unloaded brcmfmac"
+  fi
+}
+
+load_brcmfmac() {
+  "$MODPROBE" brcmfmac_wcc 2>/dev/null || true
+  "$MODPROBE" brcmfmac || true
+  if mod_loaded brcmfmac; then
+    echo "macbook10-1-sleep: post $1: reloaded brcmfmac"
+  else
+    echo "macbook10-1-sleep: warning: brcmfmac NOT loaded after $1" >&2
+  fi
+}
+
+case "${2:-}" in
+  suspend|hibernate|hybrid-sleep|suspend-then-hibernate) ;;
+  *) exit 0 ;;
+esac
+
+case "${1:-}" in
+  pre)
+    disable_nvme_d3cold
+    unload_brcmfmac "$2"
+    ;;
+  post)
+    disable_nvme_d3cold
+    load_brcmfmac "$2"
+    ;;
+esac
+exit 0

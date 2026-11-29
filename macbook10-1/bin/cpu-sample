@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Lightweight CPU & per-process sampler for the MacBook10,1 Cinnamon applet.
+
+Maintains ~/.cache/mintbook/{cpu.state,cpu.procs,cpu.stack,app-colors.json} in
+the same format expected by cpu-menu, and prints a compact JSON summary for the
+native Cinnamon panel applet to render stacked per-process bands with Cairo.
+
+Invoked asynchronously by the applet every ~6s (every 3rd 2s sparkline tick).
+"""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+for candidate in (
+    os.path.expanduser('~/.local/lib/macbook10-1-cpu'),
+    os.path.realpath(os.path.join(SCRIPT_DIR, '..', '..', 'macbook8-1', 'bin')),
+    SCRIPT_DIR,
+):
+    if os.path.isdir(candidate) and candidate not in sys.path:
+        sys.path.insert(0, candidate)
+
+import mintbook_cpu as mcpu        # noqa: E402
+import mintbook_appcolor as appcol  # noqa: E402
+
+HIST_MAX = 46
+CINNAMON_PRETTY = {
+    'cinnamon': 'Cinnamon',
+    'cinnamon-sessio': 'Cinnamon',
+    'cinnamon-screen': 'Lock screen',
+    'csd-power': 'Power',
+    'csd-keyboard': 'Keyboard',
+    'csd-media-keys': 'Media keys',
+    'csd-screensaver': 'Lock screen',
+    'nemo-desktop': 'Desktop',
+    'electron': 'Electron',
+    'Isolated Web Co': 'Firefox',
+    'Isolated Servic': 'Firefox',
+}
+mcpu.PRETTY.update(CINNAMON_PRETTY)
+
+
+def gsettings_get(schema, key, default=''):
+    try:
+        out = subprocess.run(
+            ['gsettings', 'get', schema, key],
+            capture_output=True, text=True, timeout=1.5,
+        ).stdout.strip()
+        if len(out) >= 2 and out[0] == "'" and out[-1] == "'":
+            return out[1:-1]
+        return out or default
+    except Exception:
+        return default
+
+
+def is_dark_theme():
+    theme = gsettings_get('org.cinnamon.theme', 'name', '')
+    if theme:
+        return 'dark' in theme.lower()
+    gtk = gsettings_get('org.cinnamon.desktop.interface', 'gtk-theme', '')
+    return 'dark' in gtk.lower()
+
+
+def cinnamon_icon_theme():
+    return gsettings_get('org.cinnamon.desktop.interface', 'icon-theme', 'Mint-Y')
+
+
+def cpu_totals():
+    with open('/proc/stat') as f:
+        vals = [int(x) for x in f.readline().split()[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    return sum(vals), idle
+
+
+def proc_times():
+    out = {}
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f'/proc/{pid}/stat') as f:
+                s = f.read()
+            name = s[s.index('(') + 1 : s.rindex(')')]
+            rest = s[s.rindex(')') + 2:].split()
+            out[pid] = (int(rest[11]) + int(rest[12]), name, int(rest[21]))
+        except Exception:
+            continue
+    return out
+
+
+def read_procs():
+    try:
+        with open(mcpu.PROCS) as f:
+            lines = f.read().splitlines()
+        head = lines[0].split()
+        proc_total = int(head[0])
+        proc_idle = int(head[1]) if len(head) > 1 else None
+        procs = {}
+        for ln in lines[1:]:
+            if not ln:
+                continue
+            pid, ticks, name = ln.split(' ', 2)
+            procs[pid] = (int(ticks), name)
+        return proc_total, proc_idle, procs
+    except Exception:
+        return None, None, {}
+
+
+def sample_once(resolve_colors=True):
+    now = time.time()
+    total, idle = cpu_totals()
+    state = mcpu.read_state()
+    prev_total = state.get('total')
+    prev_idle = state.get('idle')
+    hist = list(state.get('hist') or [])
+    tick = int(state.get('tick') or 0) + 1
+
+    dt = (total - prev_total) if prev_total is not None else 0
+    di = (idle - prev_idle) if prev_idle is not None else 0
+    pct = 100.0 * (dt - di) / dt if dt > 0 else (hist[-1] if hist else 0.0)
+    pct = max(0.0, min(100.0, pct))
+    hist = (hist + [round(pct, 1)])[-HIST_MAX:]
+
+    os.makedirs(mcpu.CACHE, exist_ok=True)
+    mcpu.write_atomic(
+        mcpu.STATE,
+        f"{total}\n{idle}\n{','.join(f'{v:.1f}' for v in hist)}\n{tick}\n",
+    )
+
+    p_total, p_idle, prev_procs = read_procs()
+    cur_procs = proc_times()
+    pdt = (total - p_total) if p_total is not None else 0
+    pdi = (idle - p_idle) if p_idle is not None else 0
+    pbusy = 100.0 * (pdt - pdi) / pdt if pdt > 0 else pct
+
+    if pdt > 0 and prev_procs:
+        top = []
+        for pid, (ticks, name, rss) in cur_procs.items():
+            prev = prev_procs.get(pid)
+            if not prev:
+                continue
+            delta = ticks - prev[0]
+            if delta <= 0:
+                continue
+            share = 100.0 * delta / pdt
+            top.append((share, int(pid), name, rss * mcpu.PAGE))
+        top.sort(reverse=True)
+        top = top[:mcpu.TOP_N]
+
+        io_prev = mcpu.read_io_table()
+        io_next = {}
+        rows = []
+        for share, pid, name, rss in top:
+            io = mcpu.pid_io(pid)
+            r_delta = w_delta = 0
+            if io:
+                rb, wb = io
+                io_next[str(pid)] = (rb, wb)
+                old = io_prev.get(str(pid))
+                if old and len(old) == 2:
+                    r_delta = max(0, rb - old[0])
+                    w_delta = max(0, wb - old[1])
+            rows.append({
+                'i': pid,
+                'n': name,
+                's': round(share, 2),
+                'm': rss,
+                'r': r_delta,
+                'w': w_delta,
+            })
+        mcpu.write_io_table(io_next)
+        sec = pdt / (mcpu.CLK * mcpu.NCPU) if mcpu.CLK and mcpu.NCPU else 6.0
+        existing = mcpu.read_stack()
+        existing.append({
+            't': round(now, 1),
+            'd': round(sec, 2),
+            'b': round(max(0.0, min(100.0, pbusy)), 1),
+            'p': rows,
+        })
+        mcpu.write_stack(existing)
+
+    mcpu.write_atomic(
+        mcpu.PROCS,
+        f'{total} {idle}\n' + ''.join(
+            f'{pid} {ticks} {name}\n' for pid, (ticks, name, _rss) in cur_procs.items()
+        ),
+    )
+
+    dark = is_dark_theme()
+    samples = mcpu.collapse_samples(mcpu.read_stack())
+    span = samples[-mcpu.BAND_SPAN:]
+    keys = mcpu.chart_names(span, limit=mcpu.BAND_N) if span else []
+
+    theme = cinnamon_icon_theme()
+    sig = appcol.signature(theme=theme)
+    bases = appcol.read_cache(sig=sig)
+
+    if resolve_colors and keys:
+        hints = mcpu.name_hints(span)
+        wants = []
+        for key in keys:
+            if key in bases:
+                continue
+            comm, pid = hints.get(key, (key, 0))
+            exe = mcpu.readlink_of(pid, 'exe') if pid else ''
+            wants.append((key, comm, key, exe))
+        if wants:
+            bases, changed = appcol.resolve(wants, cache=bases)
+            if changed:
+                appcol.write_cache(bases, sig=sig)
+
+    colors = appcol.band_colors(keys, bases, dark=dark) if keys else {}
+    bands = []
+    other = []
+    if len(span) >= 2 and keys:
+        series, other_vals, _busy = mcpu.series_for(span, keys)
+        ranked = sorted(keys, key=lambda k: -sum(series.get(k, ())))
+        other = [round(v, 2) for v in other_vals]
+        for key in ranked:
+            bands.append({
+                'name': key,
+                'color': list(colors.get(key, (128, 128, 128))),
+                'values': [round(v, 2) for v in series.get(key, [])],
+            })
+
+    latest = mcpu.latest_procs(samples, 5) if samples else []
+    top_summary = []
+    for row in latest:
+        name = row.get('n', '')
+        share = float(row.get('s') or 0.0)
+        if share < 0.2:
+            continue
+        col = colors.get(name) or appcol.swatch(name, dark=dark)
+        top_summary.append({
+            'name': name,
+            'pct': round(share, 1),
+            'label': mcpu.pct_label(share),
+            'color': list(col),
+        })
+
+    return {
+        'pct': round(pct, 1),
+        'hist': hist,
+        'bands': bands,
+        'other': other,
+        'top': top_summary[:4],
+        'dark': dark,
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Sample CPU and per-process bands')
+    parser.add_argument('--no-colors', action='store_true',
+                        help='Skip resolving missing app icon colors')
+    args = parser.parse_args(argv)
+    payload = sample_once(resolve_colors=not args.no_colors)
+    print(json.dumps(payload, separators=(',', ':')))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

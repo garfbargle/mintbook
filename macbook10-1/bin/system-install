@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Install (or revert) core MacBook10,1 system-level fixes on Linux Mint 22.3 Cinnamon:
+#   1. Palm rejection: /etc/libinput/local-overrides.quirks
+#   2. Wake/sleep:     NVMe d3cold_allowed=0 boot service + systemd-sleep hook
+#                      (also recovers Broadcom brcmfmac Wi-Fi after resume)
+#   3. Zram swap:      /etc/systemd/zram-generator.conf (zstd, ram/2)
+#   4. Login HiDPI:    enable-hidpi=on in /etc/lightdm/slick-greeter.conf
+#   5. Helper pkgs:    libinput-tools, xdotool, systemd-zram-generator
+#
+# Run with root (e.g., `sudo macbook10-1/bin/system-install` or via `pkexec`).
+# Undo: `sudo macbook10-1/bin/system-install --uninstall`
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+
+QUIRK_SRC="$ROOT_DIR/config/libinput/local-overrides.quirks"
+QUIRK_DST="/etc/libinput/local-overrides.quirks"
+
+NVME_SVC_SRC="$ROOT_DIR/config/systemd/macbook10-1-nvme-sleep.service"
+NVME_SVC_DST="/etc/systemd/system/macbook10-1-nvme-sleep.service"
+
+SLEEP_HOOK_SRC="$ROOT_DIR/config/systemd/system-sleep/macbook10-1-sleep"
+SLEEP_HOOK_DST="/usr/lib/systemd/system-sleep/macbook10-1-sleep"
+
+ZRAM_SRC="$ROOT_DIR/config/systemd/zram-generator.conf"
+ZRAM_DST="/etc/systemd/zram-generator.conf"
+
+GREETER_CONF="/etc/lightdm/slick-greeter.conf"
+NVME_SYSFS="/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "ERROR: run as root (sudo or pkexec)." >&2
+  exit 1
+fi
+
+install_packages() {
+  local missing=()
+  for pkg in libinput-tools xdotool systemd-zram-generator; do
+    if ! dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+      missing+=("$pkg")
+    fi
+  done
+  if [ "${#missing[@]}" -gt 0 ]; then
+    echo "==> Installing packages: ${missing[*]}"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}" \
+      || { apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"; }
+  else
+    echo "==> Helper packages already installed."
+  fi
+}
+
+enable_greeter_hidpi() {
+  if [ ! -f "$GREETER_CONF" ]; then
+    printf '[Greeter]\nenable-hidpi=on\n' > "$GREETER_CONF"
+    return
+  fi
+  if grep -qE '^\s*enable-hidpi\s*=' "$GREETER_CONF"; then
+    sed -i 's/^\s*enable-hidpi\s*=.*/enable-hidpi=on/' "$GREETER_CONF"
+  else
+    printf 'enable-hidpi=on\n' >> "$GREETER_CONF"
+  fi
+}
+
+revert_greeter_hidpi() {
+  if [ -f "$GREETER_CONF" ]; then
+    sed -i '/^\s*enable-hidpi\s*=/d' "$GREETER_CONF"
+  fi
+}
+
+do_install() {
+  install_packages
+
+  echo "==> Installing libinput palm-rejection quirk -> $QUIRK_DST"
+  install -d -m 755 /etc/libinput
+  install -m 644 "$QUIRK_SRC" "$QUIRK_DST"
+
+  echo "==> Installing NVMe D3cold sleep service -> $NVME_SVC_DST"
+  install -m 644 "$NVME_SVC_SRC" "$NVME_SVC_DST"
+  systemctl daemon-reload
+  systemctl enable --now macbook10-1-nvme-sleep.service
+  if [ -w "$NVME_SYSFS" ]; then
+    echo 0 > "$NVME_SYSFS"
+    echo "    $NVME_SYSFS = $(cat "$NVME_SYSFS")"
+  fi
+
+  echo "==> Installing systemd-sleep NVMe + Wi-Fi recovery hook -> $SLEEP_HOOK_DST"
+  install -d -m 755 /usr/lib/systemd/system-sleep
+  install -m 755 "$SLEEP_HOOK_SRC" "$SLEEP_HOOK_DST"
+
+  echo "==> Installing zram swap config -> $ZRAM_DST"
+  install -m 644 "$ZRAM_SRC" "$ZRAM_DST"
+  systemctl daemon-reload
+  systemctl start systemd-zram-setup@zram0.service || true
+
+  echo "==> Enabling HiDPI in $GREETER_CONF"
+  enable_greeter_hidpi
+
+  echo "Done. Log out once for Xorg/libinput to apply palm rejection."
+}
+
+do_uninstall() {
+  echo "==> Removing MacBook10,1 system fixes"
+  rm -f "$QUIRK_DST"
+  systemctl disable --now macbook10-1-nvme-sleep.service 2>/dev/null || true
+  rm -f "$NVME_SVC_DST"
+  rm -f "$SLEEP_HOOK_DST"
+  systemctl stop systemd-zram-setup@zram0.service 2>/dev/null || true
+  rm -f "$ZRAM_DST"
+  revert_greeter_hidpi
+  systemctl daemon-reload
+  echo "Reverted. Log out once for Xorg/libinput to reload."
+}
+
+case "${1:-}" in
+  --uninstall) do_uninstall ;;
+  ""|--install) do_install ;;
+  *)
+    echo "Usage: $0 [--install|--uninstall]" >&2
+    exit 2
+    ;;
+esac
