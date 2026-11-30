@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+"""Floating bottom-right Retina screenshot thumbnail toast for Cinnamon.
+
+Displays a sleek glass thumbnail preview of a newly captured screenshot in the
+bottom-right corner (auto-matching Cinnamon Light / Dark mode) with:
+  - One-click Copy button + right-click context menu (Copy to Clipboard, Open,
+    Show in Folder, Move to Trash)
+  - Persistent X11 clipboard ownership after the toast fades out so pasting the
+    PNG into browsers / Electron apps / Relay works reliably until replaced.
+
+Usage:
+  macbook10-1-snap-toast [--clip-only] /path/to/screenshot.png
+"""
+import argparse
+import math
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import time
+
+PIDFILE = Path.home() / '.cache/mintbook/snap-toast.pid'
+WIDTH, HEIGHT, SHADOW, RADIUS = 324, 96, 14, 16
+
+LIGHT = {
+    'top': (242, 244, 247, 0.97),
+    'bottom': (222, 226, 232, 0.96),
+    'edge': (255, 255, 255, 0.80),
+    'rim': (50, 54, 62, 0.20),
+    'fg': (32, 35, 42),
+    'tile': (255, 255, 255, 0.60),
+    'tile_hi': (255, 255, 255, 0.85),
+    'tile_edge': (255, 255, 255, 0.72),
+    'blue': (0, 122, 255),
+    'green': (40, 175, 78),
+}
+
+DARK = {
+    'top': (66, 70, 78, 0.97),
+    'bottom': (46, 49, 56, 0.96),
+    'edge': (255, 255, 255, 0.16),
+    'rim': (0, 0, 0, 0.42),
+    'fg': (248, 250, 252),
+    'tile': (255, 255, 255, 0.12),
+    'tile_hi': (255, 255, 255, 0.20),
+    'tile_edge': (255, 255, 255, 0.12),
+    'blue': (10, 132, 255),
+    'green': (48, 209, 88),
+}
+
+
+def detect_appearance():
+    """Detect current Cinnamon Light vs Dark mode via XApp portal / GTK theme."""
+    try:
+        res = subprocess.run(
+            ['gsettings', 'get', 'org.x.apps.portal', 'color-scheme'],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0:
+            val = res.stdout.strip().strip("'\"")
+            if val == 'prefer-dark':
+                return 'dark'
+            if val == 'prefer-light':
+                return 'light'
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            ['gsettings', 'get', 'org.cinnamon.desktop.interface', 'gtk-theme'],
+            capture_output=True, text=True, timeout=2,
+        )
+        if res.returncode == 0 and 'dark' in res.stdout.lower():
+            return 'dark'
+    except OSError:
+        pass
+    return 'light'
+
+
+def replace_previous_toast():
+    """Dismiss any earlier visible toast (leaving background clipboard holders intact)."""
+    try:
+        if PIDFILE.exists():
+            old_pid = int(PIDFILE.read_text(encoding='utf-8').strip())
+            if old_pid != os.getpid():
+                os.kill(old_pid, signal.SIGUSR1)
+    except (OSError, ValueError):
+        pass
+    PIDFILE.parent.mkdir(parents=True, exist_ok=True)
+    PIDFILE.write_text(str(os.getpid()), encoding='utf-8')
+
+
+def show_toast(path, clip_only=False):
+    import cairo
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('PangoCairo', '1.0')
+    from gi.repository import Gtk, Gdk, GdkPixbuf, GLib, Pango, PangoCairo
+
+    screen = Gdk.Screen.get_default()
+    if screen is None:
+        return False
+
+    replace_previous_toast()
+
+    pix = GdkPixbuf.Pixbuf.new_from_file(str(path))
+    if clip_only:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    colors = DARK if detect_appearance() == 'dark' else LIGHT
+    display = Gdk.Display.get_default()
+    monitor = display.get_primary_monitor() or display.get_monitor(0)
+    scale = max(1, monitor.get_scale_factor())
+
+    # Build crisp Retina thumbnail at native monitor scale
+    tw, th = 92, 68
+    tw_px, th_px = tw * scale, th * scale
+    pw, ph = pix.get_width(), pix.get_height()
+    fit = max(tw_px / max(1, pw), th_px / max(1, ph))
+    sw, sh = max(1, round(pw * fit)), max(1, round(ph * fit))
+    scaled = pix.scale_simple(sw, sh, GdkPixbuf.InterpType.BILINEAR)
+    cropped = GdkPixbuf.Pixbuf.new(GdkPixbuf.Colorspace.RGB, scaled.get_has_alpha(), 8, tw_px, th_px)
+    scaled.copy_area(max(0, (sw - tw_px) // 2), max(0, (sh - th_px) // 2), tw_px, th_px, cropped, 0, 0)
+    thumb_surface = Gdk.cairo_surface_create_from_pixbuf(cropped, scale, None)
+
+    state = {
+        'hover': None,
+        'pointer_inside': False,
+        'menu_open': False,
+        'copied': False,
+        'closing': False,
+        'holding_clipboard': False,
+        'elapsed': 0.0,
+        'last_tick': time.monotonic(),
+    }
+
+    rects = {
+        'thumb': (14, 14, tw, th),
+        'copy': (118, 54, 90, 28),
+        'open': (216, 54, 94, 28),
+        'close': (WIDTH - 28, 10, 18, 18),
+    }
+
+    def rrect(cr, x, y, w, h, r):
+        r = max(0, min(r, w / 2, h / 2))
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 3 * math.pi / 2)
+        cr.close_path()
+
+    def rgba(cr, c, a=None):
+        cr.set_source_rgba(c[0] / 255, c[1] / 255, c[2] / 255,
+                           c[3] if a is None and len(c) > 3 else (1.0 if a is None else a))
+
+    def draw_text(cr, s, x, y, size, color, alpha=1.0, weight='normal', align='left', width=None):
+        layout = PangoCairo.create_layout(cr)
+        desc = Pango.FontDescription(f'Sans {size}')
+        if weight == 'bold':
+            desc.set_weight(Pango.Weight.BOLD)
+        elif weight == 'medium':
+            desc.set_weight(Pango.Weight.MEDIUM)
+        layout.set_font_description(desc)
+        if width:
+            layout.set_width(int(width * Pango.SCALE))
+            layout.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
+        if align == 'center' and width:
+            layout.set_alignment(Pango.Alignment.CENTER)
+        layout.set_text(str(s), -1)
+        cr.move_to(x, y)
+        rgba(cr, color, alpha)
+        PangoCairo.show_layout(cr, layout)
+
+    win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+    win.set_title('Screenshot saved')
+    win.set_decorated(False)
+    win.set_skip_taskbar_hint(True)
+    win.set_skip_pager_hint(True)
+    win.set_keep_above(True)
+    win.set_accept_focus(False)
+    win.set_resizable(False)
+    win.set_app_paintable(True)
+    win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+    visual = screen.get_rgba_visual()
+    if visual:
+        win.set_visual(visual)
+
+    area = Gtk.DrawingArea()
+    area.set_size_request(WIDTH + 2 * SHADOW, HEIGHT + 2 * SHADOW)
+    area.add_events(
+        Gdk.EventMask.BUTTON_PRESS_MASK
+        | Gdk.EventMask.BUTTON_RELEASE_MASK
+        | Gdk.EventMask.POINTER_MOTION_MASK
+        | Gdk.EventMask.ENTER_NOTIFY_MASK
+        | Gdk.EventMask.LEAVE_NOTIFY_MASK
+    )
+    win.add(area)
+
+    def dismiss():
+        if state['closing']:
+            return
+        state['closing'] = True
+        t0 = time.monotonic()
+
+        def step():
+            f = min(1.0, (time.monotonic() - t0) / 0.14)
+            Gtk.Widget.set_opacity(win, max(0.0, 1.0 - f * f))
+            if f < 1.0:
+                return True
+            win.hide()
+            if not state['holding_clipboard']:
+                Gtk.main_quit()
+            return False
+
+        GLib.timeout_add(16, step)
+
+    def do_open():
+        if clip_only:
+            dismiss()
+            return
+        subprocess.Popen(['xdg-open', str(path)], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dismiss()
+
+    def do_show_in_folder():
+        if clip_only:
+            return
+        subprocess.Popen(['nemo', str(path)], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        dismiss()
+
+    def do_trash():
+        if clip_only:
+            return
+        subprocess.run(['gio', 'trash', str(path)], check=False)
+        dismiss()
+
+    def do_copy(auto_dismiss=True):
+        if state['copied']:
+            return
+        try:
+            atom = Gdk.Atom.intern('CLIPBOARD', False)
+            clipboard = Gtk.Clipboard.get(atom)
+            clipboard.set_image(pix)
+            owner = Gdk.selection_owner_get(atom)
+            # Hand off strictly image/png to csd-clipboard (avoids 6x re-encoding and audio/x-riff junk)
+            clipboard.set_can_store([Gtk.TargetEntry.new('image/png', 0, 0)])
+            clipboard.store()
+            if Gdk.selection_owner_get(atom) == owner:
+                # No clipboard manager accepted the handoff -> stay alive hidden until replaced
+                state['holding_clipboard'] = True
+
+                def changed(*_):
+                    if Gdk.selection_owner_get(atom) != owner:
+                        state['holding_clipboard'] = False
+                        if state['closing']:
+                            Gtk.main_quit()
+
+                clipboard.connect('owner-change', changed)
+                GLib.timeout_add_seconds(900, lambda: (Gtk.main_quit(), False)[1])
+        except Exception:
+            pass
+        state['copied'] = True
+        area.queue_draw()
+        if auto_dismiss:
+            GLib.timeout_add(900, lambda: (dismiss(), False)[1])
+
+    def show_context_menu(event):
+        menu = Gtk.Menu()
+
+        item_copy = Gtk.MenuItem(label='Copy to Clipboard')
+        item_copy.connect('activate', lambda *_: do_copy())
+        menu.append(item_copy)
+
+        if not clip_only:
+            item_open = Gtk.MenuItem(label='Open')
+            item_open.connect('activate', lambda *_: do_open())
+            menu.append(item_open)
+
+            item_folder = Gtk.MenuItem(label='Show in Folder')
+            item_folder.connect('activate', lambda *_: do_show_in_folder())
+            menu.append(item_folder)
+
+            menu.append(Gtk.SeparatorMenuItem())
+
+            item_trash = Gtk.MenuItem(label='Move to Trash')
+            item_trash.connect('activate', lambda *_: do_trash())
+            menu.append(item_trash)
+
+        state['menu_open'] = True
+
+        def on_menu_done(*_):
+            state['menu_open'] = False
+            state['last_tick'] = time.monotonic()
+
+        menu.connect('deactivate', on_menu_done)
+        menu.show_all()
+        menu.popup_at_pointer(event)
+
+    def clear_win(_w, cr):
+        cr.save()
+        cr.set_operator(cairo.OPERATOR_SOURCE)
+        cr.set_source_rgba(0, 0, 0, 0)
+        cr.paint()
+        cr.restore()
+        return False
+
+    def on_draw(_w, cr):
+        cr.set_antialias(cairo.ANTIALIAS_BEST)
+        ox, oy = SHADOW, SHADOW
+        for i in range(SHADOW, 0, -1):
+            rrect(cr, ox - i, oy - i + 2, WIDTH + 2 * i, HEIGHT + 2 * i, RADIUS + i)
+            cr.set_line_width(1.3)
+            cr.set_source_rgba(0, 0, 0, 0.055 * (1 - i / SHADOW) ** 2)
+            cr.stroke()
+
+        grad = cairo.LinearGradient(0, oy, 0, oy + HEIGHT)
+        top, bot = colors['top'], colors['bottom']
+        grad.add_color_stop_rgba(0, top[0] / 255, top[1] / 255, top[2] / 255, top[3])
+        grad.add_color_stop_rgba(1, bot[0] / 255, bot[1] / 255, bot[2] / 255, bot[3])
+        rrect(cr, ox, oy, WIDTH, HEIGHT, RADIUS)
+        cr.set_source(grad)
+        cr.fill_preserve()
+        rgba(cr, colors['rim'])
+        cr.set_line_width(1)
+        cr.stroke()
+
+        rrect(cr, ox + 0.75, oy + 0.75, WIDTH - 1.5, HEIGHT - 1.5, RADIUS - 0.75)
+        rgba(cr, colors['edge'])
+        cr.set_line_width(1)
+        cr.stroke()
+
+        cr.translate(ox, oy)
+        tx, ty, tw_, th_ = rects['thumb']
+        cr.save()
+        rrect(cr, tx, ty, tw_, th_, 10)
+        cr.clip()
+        cr.set_source_surface(thumb_surface, tx, ty)
+        cr.paint()
+        if state['hover'] == 'thumb':
+            cr.set_source_rgba(1, 1, 1, 0.10)
+            cr.paint()
+        cr.restore()
+        rrect(cr, tx + 0.5, ty + 0.5, tw_ - 1, th_ - 1, 9.5)
+        rgba(cr, colors['tile_edge'])
+        cr.set_line_width(1)
+        cr.stroke()
+
+        if state['copied']:
+            draw_text(cr, 'Copied to clipboard', 118, 13, 10, colors['green'], 0.98, 'bold')
+        else:
+            draw_text(cr, 'Screenshot saved', 118, 13, 10, colors['fg'], 0.94, 'bold')
+        sub_label = 'Ready to paste' if clip_only else path.name
+        draw_text(cr, sub_label, 118, 31, 8.2, colors['fg'], 0.56, width=WIDTH - 134)
+
+        cx, cy, cw, ch = rects['close']
+        if state['hover'] == 'close':
+            rrect(cr, cx, cy, cw, ch, 9)
+            rgba(cr, colors['fg'], 0.10)
+            cr.fill()
+        rgba(cr, colors['fg'], 0.65 if state['hover'] == 'close' else 0.36)
+        cr.set_line_width(1.5)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.move_to(cx + 5.5, cy + 5.5)
+        cr.line_to(cx + cw - 5.5, cy + ch - 5.5)
+        cr.move_to(cx + cw - 5.5, cy + 5.5)
+        cr.line_to(cx + 5.5, cy + ch - 5.5)
+        cr.stroke()
+
+        buttons = [('copy', '✓ Copied' if state['copied'] else 'Copy')]
+        if not clip_only:
+            buttons.append(('open', 'Open'))
+        for key, label in buttons:
+            bx, by, bw, bh = rects[key]
+            hot = state['hover'] == key
+            rrect(cr, bx, by, bw, bh, 8)
+            if key == 'copy' and state['copied']:
+                rgba(cr, colors['green'], 0.22)
+                cr.fill_preserve()
+                rgba(cr, colors['green'], 0.55)
+                cr.set_line_width(1)
+                cr.stroke()
+                draw_text(cr, label, bx, by + 6, 9, colors['green'], 0.98, 'bold', 'center', bw)
+            elif key == 'copy':
+                rgba(cr, colors['blue'], 0.96 if hot else 0.86)
+                cr.fill()
+                draw_text(cr, label, bx, by + 6, 9, (255, 255, 255), 0.98, 'bold', 'center', bw)
+            else:
+                rgba(cr, colors['tile_hi'] if hot else colors['tile'])
+                cr.fill_preserve()
+                rgba(cr, colors['tile_edge'])
+                cr.set_line_width(1)
+                cr.stroke()
+                draw_text(cr, label, bx, by + 6, 9, colors['fg'], 0.92, 'medium', 'center', bw)
+        return False
+
+    def hit_test(ex, ey):
+        x, y = ex - SHADOW, ey - SHADOW
+        for name, (rx, ry, rw, rh) in rects.items():
+            if rx <= x <= rx + rw and ry <= y <= ry + rh:
+                return name
+        return None
+
+    def on_motion(_w, e):
+        state['pointer_inside'] = True
+        h = hit_test(e.x, e.y)
+        if h != state['hover']:
+            state['hover'] = h
+            area.queue_draw()
+        return True
+
+    def on_leave(_w, _e):
+        state['pointer_inside'] = False
+        if state['hover'] is not None:
+            state['hover'] = None
+            area.queue_draw()
+        return True
+
+    def on_press(_w, e):
+        if e.button == 3:
+            show_context_menu(e)
+            return True
+        return False
+
+    def on_release(_w, e):
+        if e.button != 1:
+            return False
+        h = hit_test(e.x, e.y)
+        if h == 'copy':
+            do_copy()
+        elif h in ('open', 'thumb'):
+            do_open()
+        elif h == 'close':
+            dismiss()
+        return True
+
+    win.connect('draw', clear_win)
+    area.connect('draw', on_draw)
+    area.connect('motion-notify-event', on_motion)
+    area.connect('leave-notify-event', on_leave)
+    area.connect('button-press-event', on_press)
+    area.connect('button-release-event', on_release)
+
+    w_dip = WIDTH + 2 * SHADOW
+    h_dip = HEIGHT + 2 * SHADOW
+    win.set_size_request(w_dip, h_dip)
+    win.resize(w_dip, h_dip)
+    win.realize()
+
+    work = monitor.get_workarea()
+    x = work.x + work.width - w_dip + SHADOW - 16
+    y = work.y + work.height - h_dip + SHADOW - 16
+    win.move(x, y)
+    Gtk.Widget.set_opacity(win, 0.0)
+    win.show_all()
+
+    if clip_only:
+        do_copy(auto_dismiss=False)
+
+    t0 = time.monotonic()
+
+    def fade_in():
+        if state['closing']:
+            return False
+        f = min(1.0, (time.monotonic() - t0) / 0.12)
+        Gtk.Widget.set_opacity(win, f * f * (3 - 2 * f))
+        return f < 1.0
+
+    def tick_timer():
+        if state['closing']:
+            return False
+        now = time.monotonic()
+        delta = now - state['last_tick']
+        state['last_tick'] = now
+        timeout_s = 2.4 if clip_only else 6.0
+        if not state['pointer_inside'] and not state['menu_open'] and (clip_only or not state['copied']):
+            state['elapsed'] += delta
+            if state['elapsed'] >= timeout_s:
+                dismiss()
+                return False
+        return True
+
+    GLib.timeout_add(16, fade_in)
+    GLib.timeout_add(100, tick_timer)
+    signal.signal(signal.SIGUSR1, lambda *_: GLib.idle_add(dismiss))
+    signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(Gtk.main_quit))
+
+    try:
+        Gtk.main()
+    finally:
+        try:
+            if PIDFILE.exists() and PIDFILE.read_text(encoding='utf-8').strip() == str(os.getpid()):
+                PIDFILE.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Floating screenshot thumbnail toast.')
+    parser.add_argument('--clip-only', action='store_true',
+                        help='Copy immediately, delete temp file, show brief copied toast')
+    parser.add_argument('path', help='Path to PNG screenshot')
+    args = parser.parse_args(argv)
+    show_toast(Path(args.path).resolve(strict=True), clip_only=args.clip_only)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -337,15 +337,43 @@ class MintdropInstallTests(unittest.TestCase):
 
 
 class ScreenshotAndSunThemeTests(unittest.TestCase):
-    def test_screenshot_binding_merge_idempotent(self):
+    def test_screenshot_list_helpers_and_apply_revert(self):
         mod = load_script('screenshot_keys_mod', ROOT / 'bin/screenshot-keys')
-        merged = mod.merge_binding(['<Shift>Print'], '<Shift><Super>4')
-        self.assertEqual(merged, ['<Shift>Print', '<Shift><Super>4'])
-        self.assertEqual(mod.merge_binding(merged, '<Shift><Super>4'), merged)
+        merged = mod.merge_list(['custom0'], ['mintbook-shot-area', 'mintbook-shot-full'])
+        self.assertEqual(merged, ['custom0', 'mintbook-shot-area', 'mintbook-shot-full'])
+        self.assertEqual(mod.merge_list(merged, ['mintbook-shot-area']), merged)
+        self.assertEqual(mod.strip_list(merged, ['mintbook-shot-area']), ['custom0', 'mintbook-shot-full'])
+        self.assertEqual(
+            mod.parse_gsettings_list("@as []"),
+            [],
+        )
         self.assertEqual(
             mod.parse_gsettings_list("['Print', '<Shift><Super>3']"),
             ['Print', '<Shift><Super>3'],
         )
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.apply_shortcuts(home=tmp, enable_live=False)
+            p = mod.paths(tmp)
+            self.assertTrue(p['snap'].is_symlink())
+            self.assertTrue(p['toast'].is_symlink())
+            self.assertTrue(p['config'].exists())
+            mod.revert_shortcuts(home=tmp, enable_live=False)
+            self.assertFalse(p['snap'].exists())
+            self.assertFalse(p['toast'].exists())
+            self.assertFalse(p['config'].exists())
+
+    def test_snap_unique_filename_avoids_collisions(self):
+        import datetime as dt
+
+        mod = load_script('snap_mod', ROOT / 'bin/snap')
+        now = dt.datetime(2026, 11, 30, 12, 34, 56)
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            first = mod.unique_filename(d, now=now)
+            self.assertEqual(first.name, 'Screenshot_2026-11-30_12-34-56.png')
+            first.write_bytes(b'png')
+            second = mod.unique_filename(d, now=now)
+            self.assertEqual(second.name, 'Screenshot_2026-11-30_12-34-56_2.png')
 
     def test_sun_theme_tokyo_november_sunrise_sunset_and_phase(self):
         import datetime as dt
