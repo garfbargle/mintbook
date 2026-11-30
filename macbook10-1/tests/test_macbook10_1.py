@@ -259,5 +259,39 @@ class FirefoxVideoAndSleepReportTests(unittest.TestCase):
         self.assertAlmostEqual(rep['drain_watts'], 0.65, places=2)
 
 
+class TouchpadFeelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('touchpad_feel_mod', ROOT / 'bin/touchpad-feel')
+
+    def test_parse_scroll_distance(self):
+        sample = '\tlibinput Scrolling Pixel Distance (353):\t30\n\tlibinput Scrolling Pixel Distance Default (354):\t15\n'
+        self.assertEqual(self.mod.parse_scroll_distance(sample), 30)
+
+    def test_apply_idempotent_check_and_revert_preserves_existing_xsessionrc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            xrc = Path(tmp) / '.xsessionrc'
+            xrc.write_text('export FOO=bar\n', encoding='utf-8')
+
+            self.mod.apply_config(distance=30, home=tmp, apply_live=False)
+            self.assertTrue(self.mod.check_config(home=tmp, check_live=False)['ok'])
+            first_xrc = xrc.read_text(encoding='utf-8')
+            self.assertIn('export FOO=bar', first_xrc)
+            self.assertIn('export MOZ_USE_XINPUT2=1', first_xrc)
+
+            # Second apply with new distance updates autostart without duplicating ~/.xsessionrc block
+            self.mod.apply_config(distance=35, home=tmp, apply_live=False)
+            self.assertEqual(first_xrc, xrc.read_text(encoding='utf-8'))
+            auto = (Path(tmp) / '.config/autostart/macbook10-1-touchpad-feel.desktop').read_text(encoding='utf-8')
+            self.assertIn('"libinput Scrolling Pixel Distance" 35', auto)
+
+            # Revert restores pre-existing ~/.xsessionrc cleanly and removes managed files
+            orig = self.mod.revert_config(home=tmp, apply_live=False)
+            self.assertEqual(orig, 15)
+            self.assertEqual(xrc.read_text(encoding='utf-8').strip(), 'export FOO=bar')
+            self.assertFalse((Path(tmp) / '.config/autostart/macbook10-1-touchpad-feel.desktop').exists())
+            self.assertFalse((Path(tmp) / '.config/environment.d/60-mintbook-touchpad.conf').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

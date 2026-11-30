@@ -15,7 +15,7 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 
 | Area | Symptom on stock Mint 22.3 | Fix in `macbook10-1/` |
 |---|---|---|
-| **Palm rejection** | `Apple SPI Keyboard` reports `Vendor=0000`, so libinput's stock `MatchVendor=0x05AC` quirk never fires and Disable-While-Typing is a no-op | [`config/libinput/local-overrides.quirks`](config/libinput/local-overrides.quirks) marks keyboard internal + sets pad `112×69 mm` |
+| **Palm rejection & smooth scroll** | `Apple SPI Keyboard` reports `Vendor=0000` (so stock DWT never fires); touchpad scroll distance `15` is jumpy and Firefox lacks `MOZ_USE_XINPUT2=1` pixel scrolling | [`config/libinput/local-overrides.quirks`](config/libinput/local-overrides.quirks) fixes DWT + [`bin/touchpad-feel`](bin/touchpad-feel) sets scroll distance `30` and `MOZ_USE_XINPUT2=1` |
 | **Wake from sleep** | Apple S3X NVMe (`0000:01:00.0`) enters PCIe `D3cold` in S3 and hangs on resume; Broadcom `brcmfmac` (`0000:02:00.0`) firmware wedges across S3 (`msgbuf` timeouts / `commonring -12`) and blocks the next suspend | [`macbook10-1-nvme-sleep.service`](config/systemd/macbook10-1-nvme-sleep.service) + [`macbook10-1-sleep`](config/systemd/system-sleep/macbook10-1-sleep) keep NVMe `d3cold_allowed=0` and unload/reload `brcmfmac` across sleep |
 | **Internal speakers & mic** | Cirrus `CS4208` (`106b:6600`) leaves digital speaker amp (`0x0a` → `0x1d`) uninitialized; speakers silent (stereo internal mic works natively) | [`bin/audio-install`](bin/audio-install) builds upstream `leifliddy/macbook12-audio-driver` via DKMS (Ubuntu HWE 7.0) + WirePlumber 0.4 soft-mixer Lua rule (scales both speakers and mic) |
 | **FaceTime HD webcam** | Broadcom `14e4:1570` (`03:00.0`) has no in-tree V4L2 driver | [`bin/camera-install`](bin/camera-install) extracts firmware `5.60.0` + `1675_01XX.dat` setfile, installs upstream `patjak/facetimehd` via DKMS (848×588 @ 30 fps with active VT-d IOMMU), and protects S3 sleep |
@@ -34,10 +34,13 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 # 1. JIS -> US touch-typing keymap (Eisu/Kana -> Space, Yen -> BackSpace)
 macbook10-1/bin/jis-keys apply
 
-# 2. Native Cinnamon CPU Activity Graph applet + glass process popup
+# 2. Calmer two-finger scrolling + Firefox XInput2 pixel-accurate smooth scrolling
+macbook10-1/bin/touchpad-feel
+
+# 3. Native Cinnamon CPU Activity Graph applet + glass process popup
 macbook10-1/bin/cpu-applet-install
 
-# 3. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
+# 4. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
 macbook10-1/bin/firefox-video
 ```
 
@@ -57,7 +60,7 @@ sudo macbook10-1/bin/camera-install
 sudo macbook10-1/bin/service-trim
 ```
 
-Log out once for palm rejection (`libinput` quirk) to take effect, and reboot once to load the CS4208 speaker DKMS module (the camera loads live without rebooting when VT-d IOMMU succeeds).
+Log out once for palm rejection (`libinput` quirk) and `MOZ_USE_XINPUT2=1` smooth scrolling to take effect, and reboot once to load the CS4208 speaker DKMS module (the camera loads live without rebooting when VT-d IOMMU succeeds).
 
 ### Verify & Measure
 
@@ -76,6 +79,7 @@ Every change is cleanly reversible:
 
 ```bash
 macbook10-1/bin/jis-keys revert
+macbook10-1/bin/touchpad-feel --revert
 macbook10-1/bin/cpu-applet-install --uninstall
 macbook10-1/bin/firefox-video --undo
 sudo macbook10-1/bin/service-trim --undo

@@ -60,6 +60,15 @@ def collect_checks():
         add('Input', 'Keyboard marked internal', WARN,
             out.splitlines()[0] if out else 'check event device or relog')
 
+    rc_xi, xi_out, _ = run_cmd(['xinput', 'list-props', 'Apple SPI Touchpad'])
+    sd_m = re.search(r'libinput Scrolling Pixel Distance\s*\(\d+\):\s*(\d+)', xi_out) if rc_xi == 0 else None
+    sd_val = int(sd_m.group(1)) if sd_m else None
+    xrc_ok = 'MOZ_USE_XINPUT2=1' in read_text(os.path.expanduser('~/.xsessionrc'))
+    scroll_ok = (sd_val is not None and sd_val >= 20) and xrc_ok
+    add('Input', 'Touchpad smooth scrolling', PASS if scroll_ok else WARN,
+        f'scroll-distance={sd_val or "?"} · MOZ_USE_XINPUT2={"on" if xrc_ok else "off"}'
+        if (sd_val is not None or xrc_ok) else 'run macbook10-1/bin/touchpad-feel')
+
     # --- JIS -> US Keyboard ---
     rc, out, _ = run_cmd(['xmodmap', '-pke'])
     if rc == 0:
