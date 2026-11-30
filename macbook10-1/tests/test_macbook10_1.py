@@ -293,5 +293,48 @@ class TouchpadFeelTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / '.config/environment.d/60-mintbook-touchpad.conf').exists())
 
 
+class MintdropInstallTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('mintdrop_install_mod', ROOT / 'bin/mintdrop-install')
+
+    def test_drop_applet_metadata_valid_json(self):
+        import json
+        meta = json.loads(
+            (ROOT / 'applet/mintbook-drop@garfbargle/metadata.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(meta['uuid'], 'mintbook-drop@garfbargle')
+
+    def test_install_and_revert_user_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.mod.install_user(home=tmp, enable_live=False)
+            p = self.mod.user_paths(tmp)
+            self.assertTrue((p['bin'] / 'mintdrop').is_symlink())
+            self.assertTrue((p['bin'] / 'mintdrop-menu').is_symlink())
+            self.assertTrue((p['units'] / 'mintbook-drop.socket').is_symlink())
+            self.assertTrue(p['nemo_action'].exists())
+            nemo_txt = p['nemo_action'].read_text(encoding='utf-8')
+            self.assertIn('[Nemo Action]', nemo_txt)
+            self.assertIn('mintdrop-menu', nemo_txt)
+            self.assertTrue((p['applet'] / 'applet.js').exists())
+
+            self.mod.revert_user(home=tmp, enable_live=False)
+            self.assertFalse((p['bin'] / 'mintdrop').exists())
+            self.assertFalse(p['nemo_action'].exists())
+            self.assertFalse(p['applet'].exists())
+
+    def test_add_and_remove_drop_applet_entry(self):
+        initial = [
+            'panel1:right:0:mintbook-cpu@garfbargle:10',
+            'panel1:right:1:network@cinnamon.org:7',
+        ]
+        added, changed = self.mod.add_applet_entry(initial)
+        self.assertTrue(changed)
+        self.assertTrue(any(':mintbook-drop@garfbargle:11' in x for x in added))
+        removed, r_changed = self.mod.remove_applet_entry(added)
+        self.assertTrue(r_changed)
+        self.assertFalse(any('mintbook-drop@garfbargle' in x for x in removed))
+
+
 if __name__ == '__main__':
     unittest.main()

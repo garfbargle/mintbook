@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Install (or revert) Mintdrop + Android Quick Share for MacBook10,1 Cinnamon.
+
+Reuses the shared Mintdrop / Quick Share protocol engine from ../macbook8-1/bin/
+(zero code duplication) and integrates it natively with Linux Mint Cinnamon:
+  - Symlinks mintdrop{,-accept,-menu,-probe,-visible} into ~/.local/bin
+  - Arms zero-idle-CPU systemd user socket activation (mintbook-drop.socket :8771)
+  - Adds Nemo right-click action "Send with Mintdrop"
+  - Adds application menu entries (Mintdrop & Make Mintbook Discoverable)
+  - Installs & enables the mintbook-drop@garfbargle Cinnamon panel icon
+  - Optional root step (--advert): installs /etc/avahi/services/mintdrop.service
+    via pkexec (GUI password dialog) and recovers hci0 Bluetooth if stuck after
+    warm reboot.
+
+Usage:
+  macbook10-1/bin/mintdrop-install            # user-space setup (no root)
+  macbook10-1/bin/mintdrop-install --advert   # Avahi mDNS advert + BT check (pkexec)
+  macbook10-1/bin/mintdrop-install --revert   # cleanly remove user-space install
+"""
+import argparse
+import ast
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+UUID = 'mintbook-drop@garfbargle'
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
+SHARED_ROOT = ROOT_DIR.parent / 'macbook8-1'
+SHARED_BIN = SHARED_ROOT / 'bin'
+SHARED_CFG = SHARED_ROOT / 'config'
+
+SCRIPTS = (
+    'mintdrop',
+    'mintdrop-accept',
+    'mintdrop-menu',
+    'mintdrop-probe',
+    'mintdrop-visible',
+)
+UNITS = ('mintbook-drop.socket', 'mintbook-drop@.service')
+SOCKET = 'mintbook-drop.socket'
+AVAHI_DST = Path('/etc/avahi/services/mintdrop.service')
+
+
+def user_paths(home=None):
+    base = Path(home) if home else Path.home()
+    return {
+        'bin': base / '.local/bin',
+        'units': base / '.config/systemd/user',
+        'autostart': base / '.config/autostart/mintbook-drop-env.desktop',
+        'apps': base / '.local/share/applications',
+        'nemo_action': base / '.local/share/nemo/actions/mintbook-mintdrop.nemo_action',
+        'applet': base / '.local/share/cinnamon/applets' / UUID,
+    }
+
+
+def render_nemo_action(menu_bin):
+    return (
+        '[Nemo Action]\n'
+        'Active=true\n'
+        'Name=Send with Mintdrop\n'
+        'Comment=Send selected files to a nearby Linux machine or Android phone (Quick Share)\n'
+        f'Exec="{menu_bin}" %F\n'
+        'Icon-Name=document-send\n'
+        'Selection=notnone\n'
+        'Extensions=any;\n'
+        'Quote=double\n'
+    )
+
+
+def gsettings_get_applets():
+    raw = subprocess.run(
+        ['gsettings', 'get', 'org.cinnamon', 'enabled-applets'],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    if raw.startswith('@as '):
+        raw = raw[4:]
+    return list(ast.literal_eval(raw))
+
+
+def gsettings_set_applets(entries):
+    formatted = '[' + ', '.join(repr(item) for item in entries) + ']'
+    subprocess.run(
+        ['gsettings', 'set', 'org.cinnamon', 'enabled-applets', formatted],
+        check=True,
+    )
+
+
+def add_applet_entry(entries, uuid=UUID):
+    if any(f':{uuid}:' in item for item in entries):
+        return list(entries), False
+    max_id = 0
+    for item in entries:
+        parts = item.split(':')
+        if parts and parts[-1].isdigit():
+            max_id = max(max_id, int(parts[-1]))
+    next_id = max_id + 1
+
+    right_entries = []
+    other_entries = []
+    for item in entries:
+        parts = item.split(':')
+        if len(parts) == 5 and parts[0] == 'panel1' and parts[1] == 'right':
+            right_entries.append((int(parts[2]), parts[3], parts[4]))
+        else:
+            other_entries.append(item)
+
+    right_entries.sort(key=lambda r: r[0])
+    insert_idx = len(right_entries)
+    for idx, (_pos, name, _iid) in enumerate(right_entries):
+        if name in ('mintbook-cpu@garfbargle', 'network@cinnamon.org', 'sound@cinnamon.org'):
+            insert_idx = idx
+            break
+    right_entries.insert(insert_idx, (insert_idx, uuid, str(next_id)))
+
+    rebuilt_right = [
+        f'panel1:right:{i}:{name}:{iid}'
+        for i, (_old, name, iid) in enumerate(right_entries)
+    ]
+    return other_entries + rebuilt_right, True
+
+
+def remove_applet_entry(entries, uuid=UUID):
+    filtered = [item for item in entries if f':{uuid}:' not in item]
+    return filtered, len(filtered) != len(entries)
+
+
+def link_force(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def install_user(home=None, enable_live=True):
+    p = user_paths(home)
+    for name in SCRIPTS:
+        src = SHARED_BIN / name
+        if not src.exists():
+            raise FileNotFoundError(f'missing shared mintdrop script: {src}')
+        link_force(src, p['bin'] / name)
+
+    for unit in UNITS:
+        link_force(SHARED_CFG / 'systemd' / unit, p['units'] / unit)
+
+    link_force(SHARED_CFG / 'autostart/mintbook-drop-env.desktop', p['autostart'])
+
+    for desktop in ('mintbook-mintdrop.desktop', 'mintbook-discoverable.desktop'):
+        src_text = (SHARED_CFG / 'applications' / desktop).read_text(encoding='utf-8')
+        # Ensure Exec points directly to ~/.local/bin so launchers work regardless of PATH
+        rendered = (
+            src_text
+            .replace('Exec=mintdrop-menu', f'Exec={p["bin"] / "mintdrop-menu"}')
+            .replace('Exec=mintdrop-visible', f'Exec={p["bin"] / "mintdrop-visible"}')
+        )
+        dst = p['apps'] / desktop
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_text(rendered, encoding='utf-8')
+
+    p['nemo_action'].parent.mkdir(parents=True, exist_ok=True)
+    p['nemo_action'].write_text(
+        render_nemo_action(p['bin'] / 'mintdrop-menu'),
+        encoding='utf-8',
+    )
+
+    applet_src = ROOT_DIR / 'applet' / UUID
+    if p['applet'].exists():
+        shutil.rmtree(p['applet'])
+    shutil.copytree(applet_src, p['applet'])
+
+    if enable_live:
+        subprocess.run(
+            ['systemctl', '--user', 'import-environment',
+             'DISPLAY', 'XAUTHORITY', 'DBUS_SESSION_BUS_ADDRESS'],
+            check=False,
+        )
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True)
+        subprocess.run(['systemctl', '--user', 'enable', '--now', SOCKET], check=True)
+
+        entries = gsettings_get_applets()
+        updated, changed = add_applet_entry(entries, UUID)
+        if changed:
+            gsettings_set_applets(updated)
+        subprocess.run(
+            [
+                'dbus-send', '--session', '--dest=org.Cinnamon',
+                '--type=method_call', '/org/Cinnamon',
+                'org.Cinnamon.ReloadXlet',
+                f'string:{UUID}', 'string:APPLET',
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        subprocess.run(
+            ['update-desktop-database', str(p['apps'])],
+            capture_output=True, text=True, check=False,
+        )
+
+    print('Installed Mintdrop & Quick Share for Cinnamon:')
+    print(f'  CLI/UI symlinks : {p["bin"]}/mintdrop*')
+    print(f'  Receiver socket : {SOCKET} (TCP 8771, zero CPU when idle)')
+    print(f'  Nemo action     : {p["nemo_action"]}')
+    print(f'  Panel applet    : {UUID} (panel1:right)')
+    return 0
+
+
+def revert_user(home=None, enable_live=True):
+    p = user_paths(home)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'disable', '--now', SOCKET], check=False)
+        try:
+            entries = gsettings_get_applets()
+            updated, changed = remove_applet_entry(entries, UUID)
+            if changed:
+                gsettings_set_applets(updated)
+        except Exception:
+            pass
+
+    for name in SCRIPTS:
+        (p['bin'] / name).unlink(missing_ok=True)
+    for unit in UNITS:
+        (p['units'] / unit).unlink(missing_ok=True)
+    p['autostart'].unlink(missing_ok=True)
+    for desktop in ('mintbook-mintdrop.desktop', 'mintbook-discoverable.desktop'):
+        (p['apps'] / desktop).unlink(missing_ok=True)
+    p['nemo_action'].unlink(missing_ok=True)
+    if p['applet'].exists():
+        shutil.rmtree(p['applet'])
+
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+    print('Reverted Mintdrop & Quick Share user-space install.')
+    return 0
+
+
+def install_advert():
+    """Install /etc/avahi/services/mintdrop.service via pkexec (or directly as root)
+    and recover Bluetooth hci0 if warm reboot left it at 00:00:00:00:00:00."""
+    avahi_src = SHARED_CFG / 'avahi/mintdrop.service'
+    if not avahi_src.exists():
+        raise FileNotFoundError(f'missing Avahi service template: {avahi_src}')
+
+    helper = (
+        'set -e\n'
+        f'install -D -m 644 "{avahi_src}" "{AVAHI_DST}"\n'
+        'systemctl reload-or-restart avahi-daemon\n'
+        'rfkill unblock bluetooth || true\n'
+        'if hciconfig hci0 2>/dev/null | grep -q "00:00:00:00:00:00"; then\n'
+        '  echo "==> Recovering hci0 Bluetooth (reloading hci_uart)..."\n'
+        '  modprobe -r hci_uart 2>/dev/null || true\n'
+        '  sleep 1\n'
+        '  modprobe hci_uart\n'
+        '  sleep 2\n'
+        'fi\n'
+        'hciconfig hci0 up 2>/dev/null || true\n'
+        'hciconfig hci0 2>/dev/null | head -n 3 || true\n'
+    )
+    if os.geteuid() == 0:
+        res = subprocess.run(['/bin/bash', '-c', helper], check=False)
+    else:
+        with tempfile.NamedTemporaryFile('w', suffix='.sh', delete=False) as tf:
+            tf.write('#!/usr/bin/env bash\n' + helper)
+            tf_path = tf.name
+        try:
+            os.chmod(tf_path, 0o755)
+            res = subprocess.run(['pkexec', tf_path], check=False)
+        finally:
+            os.unlink(tf_path)
+    return res.returncode
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Install/revert Mintdrop & Quick Share for Cinnamon.')
+    parser.add_argument('--advert', action='store_true',
+                        help='Install /etc/avahi/services/mintdrop.service via pkexec and check Bluetooth hci0')
+    parser.add_argument('--revert', action='store_true',
+                        help='Remove user-space Mintdrop symlinks, units, Nemo action, and Cinnamon applet')
+    args = parser.parse_args(argv)
+
+    if args.revert:
+        return revert_user()
+    if args.advert:
+        return install_advert()
+    return install_user()
+
+
+if __name__ == '__main__':
+    sys.exit(main())
