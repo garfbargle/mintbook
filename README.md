@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/icon.svg" width="72" height="72" alt="Mintbook">
+</p>
+
 # Mintbook
 
 Hardware fixes, measured diagnostics, and desktop tooling for running **Linux Mint 22.3 (Zena)** on 12-inch Retina MacBooks (`A1534`).

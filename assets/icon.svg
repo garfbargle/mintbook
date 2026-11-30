@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Mintbook">
+  <defs>
+    <linearGradient id="bg" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7be05a"/>
+      <stop offset="48%" stop-color="#2db358"/>
+      <stop offset="100%" stop-color="#136a42"/>
+    </linearGradient>
+    <radialGradient id="sheen" cx="22%" cy="14%" r="72%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metal" x1="32" y1="15" x2="32" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="100%" stop-color="#dce7e1"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="32" y1="17" x2="32" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#172c23"/>
+      <stop offset="100%" stop-color="#0c1712"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1="23" y1="37" x2="41" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34d86c"/>
+      <stop offset="100%" stop-color="#b4fb8e"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Mint badge background -->
+  <rect width="64" height="64" rx="14" fill="url(#bg)"/>
+  <rect width="64" height="64" rx="14" fill="url(#sheen)"/>
+
+  <!-- Soft shadow beneath laptop -->
+  <ellipse cx="32" cy="51.2" rx="22.5" ry="2.2" fill="#082a1a" opacity="0.30"/>
+
+  <!-- Sleek Retina MacBook lid -->
+  <rect x="11.5" y="15.5" width="41" height="28.2" rx="3.8" fill="url(#metal)"/>
+  <!-- Generous dark glass display -->
+  <rect x="13.8" y="17.8" width="36.4" height="23.6" rx="2.0" fill="url(#screen)"/>
+
+  <!-- Crisp mint leaf centered on display -->
+  <path d="M24.4 36.8 C23.3 29.2 28.8 22.4 39.6 21.8 C40.1 32.0 33.7 37.5 25.8 36.8 Z" fill="url(#leaf)"/>
+  <path d="M24.0 37.2 C28.0 33.3 32.1 29.3 36.4 25.6" fill="none" stroke="#10221a" stroke-width="1.65" stroke-linecap="round"/>
+
+  <!-- Ultra-thin unibody wedge base + thumb notch -->
+  <path d="M7 44.6 H57 C57.6 44.6 58 45.0 58 45.6 V46.3 C58 48.2 56.0 49.4 53.5 49.4 H10.5 C8.0 49.4 6 48.2 6 46.3 V45.6 C6 45.0 6.4 44.6 7 44.6 Z" fill="url(#metal)"/>
+  <path d="M27 44.6 H37 V45.5 C37 46.2 36.4 46.6 35.6 46.6 H28.4 C27.6 46.6 27 46.2 27 45.5 Z" fill="#88a698"/>
+</svg>
