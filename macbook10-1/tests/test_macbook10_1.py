@@ -433,6 +433,21 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
             self.assertFalse((p['units'] / mod.TIMER_NAME).exists())
             self.assertFalse(p['config'].exists())
 
+    def test_repo_icon_meets_relay_mark_requirements(self):
+        import xml.etree.ElementTree as ET
+
+        icon = ROOT.parent / 'assets/icon.svg'
+        self.assertTrue(icon.exists(), 'assets/icon.svg must exist for Relay mark detection')
+        raw = icon.read_bytes()
+        self.assertGreater(len(raw), 0)
+        self.assertLessEqual(len(raw), 24 * 1024, 'Relay MAX_MARK_BYTES cap is 24 KB')
+        text = raw.decode('utf-8')
+        self.assertIn('<svg', text)
+        self.assertIn('http://www.w3.org/2000/svg', text)
+        root = ET.fromstring(text)
+        self.assertTrue(root.tag.endswith('svg'))
+        self.assertEqual(root.attrib.get('viewBox'), '0 0 64 64')
+
 
 if __name__ == '__main__':
     unittest.main()
