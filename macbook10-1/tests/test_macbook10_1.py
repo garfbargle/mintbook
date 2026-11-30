@@ -164,10 +164,20 @@ class ConfigAndSleepHookTests(unittest.TestCase):
         for rel in (
             'bin/system-install',
             'bin/audio-install',
+            'bin/firefox-video',
+            'bin/service-trim',
             'config/systemd/system-sleep/macbook10-1-sleep',
         ):
             res = subprocess.run(['bash', '-n', str(ROOT / rel)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f'{rel}: {res.stderr}')
+
+    def test_thermald_early_module_and_dropin_configs(self):
+        mods = (ROOT / 'config/modules-load.d/macbook10-1-thermal.conf').read_text(encoding='utf-8')
+        self.assertIn('coretemp', mods)
+        self.assertIn('intel_rapl_msr', mods)
+        dropin = (ROOT / 'config/systemd/thermald-wait-sensors.conf').read_text(encoding='utf-8')
+        self.assertIn('After=systemd-modules-load.service', dropin)
+        self.assertIn('/sys/class/powercap/intel-rapl:0', dropin)
 
     def test_applet_metadata_valid_json(self):
         import json
@@ -175,6 +185,38 @@ class ConfigAndSleepHookTests(unittest.TestCase):
             (ROOT / 'applet/mintbook-cpu@garfbargle/metadata.json').read_text(encoding='utf-8')
         )
         self.assertEqual(meta['uuid'], 'mintbook-cpu@garfbargle')
+
+
+class FirefoxVideoAndSleepReportTests(unittest.TestCase):
+    def test_firefox_video_apply_check_undo_keeps_vp9(self):
+        script = ROOT / 'bin/firefox-video'
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env['FIREFOX_PROFILE_DIR'] = tmp
+            # apply
+            r1 = subprocess.run([str(script)], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(r1.returncode, 0)
+            user_js = (Path(tmp) / 'user.js').read_text(encoding='utf-8')
+            self.assertIn('user_pref("media.av1.enabled", false);', user_js)
+            self.assertNotIn('vp9', user_js.lower().split('user_pref', 1)[1])
+            # idempotent second apply
+            subprocess.run([str(script)], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(user_js, (Path(tmp) / 'user.js').read_text(encoding='utf-8'))
+            # check
+            r_chk = subprocess.run([str(script), '--check'], env=env, capture_output=True, text=True, check=True)
+            self.assertIn('OK:', r_chk.stdout)
+            # undo
+            subprocess.run([str(script), '--undo'], env=env, capture_output=True, text=True, check=True)
+            self.assertFalse((Path(tmp) / 'user.js').exists())
+
+    def test_sleep_report_compute_drain_math(self):
+        mod = load_script('sleep_report_mod', ROOT / 'bin/sleep-report')
+        before = {'sleep_mode': 'deep', 'nvme_d3cold': '0', 'battery': {'percent': 80.0, 'wh': 26.0}}
+        after = {'sleep_mode': 'deep', 'nvme_d3cold': '0', 'battery': {'percent': 76.0, 'wh': 24.7}}
+        rep = mod.compute_report(before, after, sleep_sec=7200)
+        self.assertEqual(rep['drain_percent'], 4.0)
+        self.assertEqual(rep['drain_percent_per_hour'], 2.0)
+        self.assertAlmostEqual(rep['drain_watts'], 0.65, places=2)
 
 
 if __name__ == '__main__':

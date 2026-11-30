@@ -26,6 +26,34 @@ function readFileText(path) {
   }
 }
 
+function findPkgTempPath() {
+  try {
+    let dir = Gio.File.new_for_path('/sys/class/thermal');
+    let en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+    let info;
+    while ((info = en.next_file(null)) !== null) {
+      let name = info.get_name();
+      if (!name.startsWith('thermal_zone')) continue;
+      let t = readFileText(`/sys/class/thermal/${name}/type`);
+      if (t && t.trim() === 'x86_pkg_temp') {
+        return `/sys/class/thermal/${name}/temp`;
+      }
+    }
+  } catch (e) {
+    // ignore missing thermal sysfs
+  }
+  return null;
+}
+
+function readPkgTempC(path) {
+  if (!path) return null;
+  let raw = readFileText(path);
+  if (!raw) return null;
+  let v = parseInt(raw.trim(), 10);
+  if (isNaN(v) || v <= 0) return null;
+  return Math.round(v / 1000);
+}
+
 function readCpuStat() {
   let text = readFileText('/proc/stat');
   if (!text) return null;
@@ -76,6 +104,7 @@ class MintbookCpuApplet extends Applet.Applet {
     this._top = [];
     this._pct = 0;
     this._prevStat = readCpuStat();
+    this._tempPath = findPkgTempPath();
     this._tickCount = 0;
     this._sampling = false;
     this._timerId = 0;
@@ -190,7 +219,11 @@ class MintbookCpuApplet extends Applet.Applet {
   }
 
   _updateTooltip() {
-    let lines = [`CPU ${Math.round(this._pct)}%`];
+    let tempC = readPkgTempC(this._tempPath);
+    let head = tempC !== null
+      ? `CPU ${Math.round(this._pct)}% · ${tempC}°C`
+      : `CPU ${Math.round(this._pct)}%`;
+    let lines = [head];
     for (let i = 0; i < this._top.length; i++) {
       let p = this._top[i];
       lines.push(`• ${p.name}  ${p.label}`);

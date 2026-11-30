@@ -27,6 +27,12 @@ SLEEP_HOOK_DST="/usr/lib/systemd/system-sleep/macbook10-1-sleep"
 ZRAM_SRC="$ROOT_DIR/config/systemd/zram-generator.conf"
 ZRAM_DST="/etc/systemd/zram-generator.conf"
 
+THERMAL_MOD_SRC="$ROOT_DIR/config/modules-load.d/macbook10-1-thermal.conf"
+THERMAL_MOD_DST="/etc/modules-load.d/macbook10-1-thermal.conf"
+
+THERMAL_DROPIN_SRC="$ROOT_DIR/config/systemd/thermald-wait-sensors.conf"
+THERMAL_DROPIN_DST="/etc/systemd/system/thermald.service.d/10-wait-sensors.conf"
+
 GREETER_CONF="/etc/lightdm/slick-greeter.conf"
 NVME_SYSFS="/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed"
 
@@ -94,6 +100,15 @@ do_install() {
   systemctl daemon-reload
   systemctl start systemd-zram-setup@zram0.service || true
 
+  echo "==> Fixing thermald boot race (coretemp + intel_rapl_msr)"
+  install -d -m 755 /etc/modules-load.d /etc/systemd/system/thermald.service.d
+  install -m 644 "$THERMAL_MOD_SRC" "$THERMAL_MOD_DST"
+  install -m 644 "$THERMAL_DROPIN_SRC" "$THERMAL_DROPIN_DST"
+  modprobe coretemp 2>/dev/null || true
+  modprobe intel_rapl_msr 2>/dev/null || true
+  systemctl daemon-reload
+  systemctl restart thermald.service || true
+
   echo "==> Enabling HiDPI in $GREETER_CONF"
   enable_greeter_hidpi
 
@@ -108,6 +123,8 @@ do_uninstall() {
   rm -f "$SLEEP_HOOK_DST"
   systemctl stop systemd-zram-setup@zram0.service 2>/dev/null || true
   rm -f "$ZRAM_DST"
+  rm -f "$THERMAL_MOD_DST" "$THERMAL_DROPIN_DST"
+  rmdir /etc/systemd/system/thermald.service.d 2>/dev/null || true
   revert_greeter_hidpi
   systemctl daemon-reload
   echo "Reverted. Log out once for Xorg/libinput to reload."

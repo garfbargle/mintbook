@@ -32,10 +32,12 @@ Captured on **2026-11-29** on `cobo-MacBook-pink` (`MacBook10,1`, board `Mac-EE2
    - `keycode 101` (`KEY_KATAKANAHIRAGANA`, `かな` right of Space) → `space`
    - `keycode 132` (`KEY_YEN`, `¥` left of Backspace) → `BackSpace`
    - `keycode 97` (`KEY_RO`, left of Right Shift) left untouched.
+6. **Kaby Lake video decode (VP9 stays ON, AV1 off)**: Unlike Broadwell (`MacBook8,1`), Intel HD Graphics 615 (`iHD`) decodes VP9 8-bit/10-bit, H.264, VP8, and HEVC in hardware — only AV1 falls back to CPU. `bin/firefox-video` disables `media.av1.enabled` only, keeping 1440p60/4K60 VP9 on the GPU.
+7. **`thermald` boot-order race**: Stock Mint starts `thermald.service` 2–3 seconds before `coretemp` and `intel_rapl_msr` load, causing `thermald` to log `NO RAPL sysfs present` / `No coretemp sysfs found` / `No Zones present` and run blind. Preloading `coretemp` + `intel_rapl_msr` via `/etc/modules-load.d/macbook10-1-thermal.conf` and ordering `thermald` after `systemd-modules-load.service` fixes this cleanly.
 
 ---
 
 ## Optional Future Additions
 
-- **FaceTime HD webcam**: Install `facetimehd` DKMS (848×588 sensor fix) + Apple firmware 1.43.0 + `intel_iommu=off` in `/etc/default/grub` (`sudo update-grub` applies directly on this machine's UEFI GRUB setup).
-- **Sleep verification**: Run a short lid-close test after reboot and verify `journalctl -b | grep "PM: suspend"` shows both `entry (deep)` and `exit`, plus clean `cinnamon-screensaver` unlock and working audio/Wi-Fi.
+- **FaceTime HD webcam (`14e4:1570`)**: Unlike MacBook8,1, MacBook10,1 requires newer Boot Camp `S2ISP-01.55.00` firmware (not 1.43.0), the 848×588 sensor fix, and ACPI `\_SB_.PCI0.RP10.CMRA.CMPE` power sequencing (`patjak/facetimehd#326`), plus unloading `facetimehd` across S3 suspend so it does not block sleep. Keep on-demand / opt-in if video calls are needed on this laptop.
+- **Overnight S3 battery check**: Run `macbook10-1/bin/sleep-report arm` before closing the lid overnight and `macbook10-1/bin/sleep-report show` on wake to verify long-sleep %/hr drain.
