@@ -22,6 +22,8 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 | **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
 | **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
 | **Quick Share (`mintdrop`)** | Native LAN + Android Quick Share file & link sharing with zero idle daemon | [`bin/mintdrop-install`](bin/mintdrop-install) arms systemd socket `:8771`, Nemo right-click **"Send with Mintdrop"**, and panel icon [`mintbook-drop@garfbargle`](applet/mintbook-drop@garfbargle/) |
+| **Screenshots** | MacBook keyboards have no `Print` key, leaving Mint's default screenshot shortcuts unreachable | [`bin/screenshot-keys`](bin/screenshot-keys) adds `Cmd+Shift+3/4/5` (full / area / window → auto-save to `~/Desktop`) + `Ctrl` variants for clipboard |
+| **Auto Light / Dark** | No built-in sunrise/sunset theme switching on Cinnamon | [`bin/sun-theme`](bin/sun-theme) computes exact local sunrise/sunset offline (NOAA math) and switches GTK, Cinnamon shell, and portal color-scheme in sync |
 | **Video decode** | YouTube serves AV1 (software `dav1d` CPU burn on fanless i7-7Y75) even though Intel HD 615 decodes VP9/H.264/HEVC in silicon | [`bin/firefox-video`](bin/firefox-video) disables AV1 only in Firefox `user.js` so YouTube serves hardware-decoded VP9/H.264 |
 | **Thermals & polish** | `thermald` starts before `coretemp`/`intel_rapl_msr` load (runs blind with zero zones); tiny 1× login box; 2 GB disk swapfile only; `ModemManager` spams logs | Early `modules-load.d` + `thermald` drop-in, `enable-hidpi=on`, `zstd` zram (`ram / 2`), optional [`bin/service-trim`](bin/service-trim), and [`bin/sleep-report`](bin/sleep-report) |
 
@@ -44,7 +46,13 @@ macbook10-1/bin/cpu-applet-install
 # 4. Mintdrop + Android Quick Share (socket :8771, Nemo action, Cinnamon panel icon)
 macbook10-1/bin/mintdrop-install
 
-# 5. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
+# 5. Mac-style screenshot shortcuts (Cmd+Shift+3/4/5 -> ~/Desktop, +Ctrl -> clipboard)
+macbook10-1/bin/screenshot-keys
+
+# 6. Automatic sunrise/sunset Light <-> Dark mode (systemd user timer)
+macbook10-1/bin/sun-theme install
+
+# 7. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
 macbook10-1/bin/firefox-video
 ```
 
@@ -74,6 +82,7 @@ Log out once for palm rejection (`libinput` quirk) and `MOZ_USE_XINPUT2=1` smoot
 ```bash
 macbook10-1/bin/doctor                  # read-only health check (no sudo)
 macbook10-1/bin/camera-diag --capture   # FaceTime HD driver/firmware + 5-frame capture test
+macbook10-1/bin/sun-theme status        # show today's sunrise/sunset & active Light/Dark mode
 macbook10-1/bin/sleep-report arm        # arm before closing lid to measure overnight S3 drain
 macbook10-1/bin/sleep-report show       # show duration, %/hr, W, and post-wake health
 ```
@@ -87,6 +96,8 @@ Every change is cleanly reversible:
 ```bash
 macbook10-1/bin/jis-keys revert
 macbook10-1/bin/touchpad-feel --revert
+macbook10-1/bin/screenshot-keys --revert
+macbook10-1/bin/sun-theme uninstall
 macbook10-1/bin/cpu-applet-install --uninstall
 macbook10-1/bin/mintdrop-install --revert
 macbook10-1/bin/firefox-video --undo
