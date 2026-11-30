@@ -19,8 +19,9 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 | **Wake from sleep** | Apple S3X NVMe (`0000:01:00.0`) enters PCIe `D3cold` in S3 and hangs on resume; Broadcom `brcmfmac` (`0000:02:00.0`) firmware wedges across S3 (`msgbuf` timeouts / `commonring -12`) and blocks the next suspend | [`macbook10-1-nvme-sleep.service`](config/systemd/macbook10-1-nvme-sleep.service) + [`macbook10-1-sleep`](config/systemd/system-sleep/macbook10-1-sleep) keep NVMe `d3cold_allowed=0` and unload/reload `brcmfmac` across sleep |
 | **Internal speakers** | Cirrus `CS4208` (`106b:6600`) leaves digital speaker amp (`0x0a` → `0x1d`) uninitialized; speakers silent | [`bin/audio-install`](bin/audio-install) builds upstream `leifliddy/macbook12-audio-driver` via DKMS (Ubuntu HWE 7.0) + WirePlumber 0.4 soft-mixer Lua rule |
 | **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
-| **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
-| **Polish** | Tiny 1× login box on 2304×1440; 2 GB disk swapfile only | `enable-hidpi=on` in `slick-greeter.conf` + `zstd` zram swap (`ram / 2`) |
+| **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
+| **Video decode** | YouTube serves AV1 (software `dav1d` CPU burn on fanless i7-7Y75) even though Intel HD 615 decodes VP9/H.264/HEVC in silicon | [`bin/firefox-video`](bin/firefox-video) disables AV1 only in Firefox `user.js` so YouTube serves hardware-decoded VP9/H.264 |
+| **Thermals & polish** | `thermald` starts before `coretemp`/`intel_rapl_msr` load (runs blind with zero zones); tiny 1× login box; 2 GB disk swapfile only; `ModemManager` spams logs | Early `modules-load.d` + `thermald` drop-in, `enable-hidpi=on`, `zstd` zram (`ram / 2`), optional [`bin/service-trim`](bin/service-trim), and [`bin/sleep-report`](bin/sleep-report) |
 
 ---
 
@@ -34,24 +35,32 @@ macbook10-1/bin/jis-keys apply
 
 # 2. Native Cinnamon CPU Activity Graph applet + glass process popup
 macbook10-1/bin/cpu-applet-install
+
+# 3. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
+macbook10-1/bin/firefox-video
 ```
 
 ### System fixes (root via `sudo` or GUI `pkexec`)
 
 ```bash
-# Palm rejection, NVMe D3cold sleep fix, Wi-Fi wake hook, zram, login HiDPI
+# Palm rejection, NVMe D3cold + Wi-Fi S3 hook, thermald RAPL/coretemp fix, zram, login HiDPI
 sudo macbook10-1/bin/system-install
 
 # Internal speakers (CS4208 DKMS driver + WirePlumber 0.4 softvol)
 sudo macbook10-1/bin/audio-install
+
+# Optional: disable unused ModemManager / switcheroo-control / kerneloops
+sudo macbook10-1/bin/service-trim
 ```
 
 Log out once for palm rejection (`libinput` quirk) to take effect, and reboot once to load the CS4208 speaker DKMS module.
 
-### Verify
+### Verify & Measure
 
 ```bash
-macbook10-1/bin/doctor
+macbook10-1/bin/doctor              # read-only health check (no sudo)
+macbook10-1/bin/sleep-report arm    # arm before closing lid to measure overnight S3 drain
+macbook10-1/bin/sleep-report show   # show duration, %/hr, W, and post-wake health
 ```
 
 ---
@@ -63,6 +72,8 @@ Every change is cleanly reversible:
 ```bash
 macbook10-1/bin/jis-keys revert
 macbook10-1/bin/cpu-applet-install --uninstall
+macbook10-1/bin/firefox-video --undo
+sudo macbook10-1/bin/service-trim --undo
 sudo macbook10-1/bin/system-install --uninstall
 sudo macbook10-1/bin/audio-install --uninstall
 ```

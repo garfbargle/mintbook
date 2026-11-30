@@ -120,10 +120,36 @@ def collect_checks():
         PASS if re.search(r'(?m)^\s*enable-hidpi\s*=\s*on\b', greeter_text) else WARN,
         'enable-hidpi=on' if 'enable-hidpi=on' in greeter_text else 'not set in slick-greeter.conf')
 
-    # --- Memory / Zram ---
+    # --- Firefox Hardware Video (Kaby Lake VP9/H.264, AV1 off) ---
+    ff_ini = os.path.expanduser('~/.mozilla/firefox/profiles.ini')
+    if os.path.exists(ff_ini):
+        ff_dir = None
+        in_install = False
+        for ln in read_text(ff_ini).splitlines():
+            if ln.startswith('[Install'):
+                in_install = True
+            elif ln.startswith('['):
+                in_install = False
+            elif in_install and ln.startswith('Default='):
+                ff_dir = os.path.expanduser(f'~/.mozilla/firefox/{ln.split("=", 1)[1].strip()}')
+                break
+        user_js = read_text(os.path.join(ff_dir, 'user.js')) if ff_dir else ''
+        av1_off = 'user_pref("media.av1.enabled", false);' in user_js
+        add('Desktop', 'Firefox HW video (AV1 off)', PASS if av1_off else WARN,
+            'media.av1.enabled=false (hardware VP9/H.264)' if av1_off else 'run macbook10-1/bin/firefox-video')
+
+    # --- Memory / Zram & Thermals ---
     swaps = read_text('/proc/swaps')
     add('System', 'Zram swap', PASS if '/dev/zram' in swaps else WARN,
         'active' if '/dev/zram' in swaps else 'not active (disk swapfile only)')
+
+    thermal_mod = read_text('/etc/modules-load.d/macbook10-1-thermal.conf')
+    thermal_dropin = os.path.exists('/etc/systemd/system/thermald.service.d/10-wait-sensors.conf')
+    rapl_ok = os.path.isdir('/sys/class/powercap/intel-rapl:0')
+    _, td_active, _ = run_cmd(['systemctl', 'is-active', 'thermald.service'])
+    td_ok = (td_active == 'active' and rapl_ok and 'intel_rapl_msr' in thermal_mod and thermal_dropin)
+    add('System', 'thermald & RAPL sensors', PASS if td_ok else WARN,
+        f'thermald={td_active or "?"}, rapl={"yes" if rapl_ok else "no"}, early-load={"yes" if thermal_dropin else "no"}')
 
     # --- Battery & Thermals ---
     cap_now = read_text('/sys/class/power_supply/BAT0/charge_now')
@@ -132,7 +158,15 @@ def collect_checks():
     if cap_now.isdigit() and cap_full.isdigit() and int(cap_full) > 0:
         pct = 100.0 * int(cap_now) / int(cap_full)
         health = 100.0 * int(cap_full) / int(cap_des) if cap_des.isdigit() and int(cap_des) else 0
-        add('Power', 'Battery', PASS, f'{pct:.0f}% charged · {health:.0f}% design health')
+        pkg_c = None
+        for z in sorted(os.listdir('/sys/class/thermal')) if os.path.isdir('/sys/class/thermal') else []:
+            if z.startswith('thermal_zone') and read_text(f'/sys/class/thermal/{z}/type') == 'x86_pkg_temp':
+                t = read_text(f'/sys/class/thermal/{z}/temp')
+                if t.isdigit():
+                    pkg_c = int(t) // 1000
+                break
+        extra = f' · CPU {pkg_c}°C' if pkg_c is not None else ''
+        add('Power', 'Battery', PASS, f'{pct:.0f}% charged · {health:.0f}% design health{extra}')
 
     return results
 

@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# service-trim — disable background daemons for hardware MacBook10,1 does not have.
+#
+#   macbook10-1/bin/service-trim --check    # read-only status (no root needed)
+#   sudo macbook10-1/bin/service-trim       # disable & stop
+#   sudo macbook10-1/bin/service-trim --undo # re-enable & start
+#
+# Deliberately narrow and zero-downside:
+#   - ModemManager.service       (no cellular modem; logs errors on every Wi-Fi wake)
+#   - switcheroo-control.service (single Intel HD 615 GPU; no hybrid GPU)
+#   - kerneloops.service         (legacy crash uploader)
+#
+# Leaves printing (cups), Bluetooth, Avahi, firewall (ufw), thermald, and
+# power-profiles-daemon completely untouched.
+
+set -euo pipefail
+
+UNITS=(
+  ModemManager.service
+  switcheroo-control.service
+  kerneloops.service
+)
+
+MODE=apply
+case "${1-}" in
+  --check) MODE=check ;;
+  --undo)  MODE=undo ;;
+  ""|--apply) MODE=apply ;;
+  *) echo "usage: $0 [--check|--apply|--undo]" >&2; exit 2 ;;
+esac
+
+if [ "$MODE" = check ]; then
+  for u in "${UNITS[@]}"; do
+    en=$(systemctl is-enabled "$u" 2>/dev/null || true)
+    ac=$(systemctl is-active "$u" 2>/dev/null || true)
+    printf '  %-28s enabled=%-10s active=%s\n' "$u" "${en:-missing}" "${ac:-inactive}"
+  done
+  exit 0
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "ERROR: run as root (sudo or pkexec) for --apply / --undo." >&2
+  exit 1
+fi
+
+if [ "$MODE" = apply ]; then
+  for u in "${UNITS[@]}"; do
+    if systemctl list-unit-files "$u" --no-legend 2>/dev/null | grep -q "$u"; then
+      systemctl disable --now "$u" 2>/dev/null || true
+      echo "disabled: $u"
+    fi
+  done
+else
+  for u in "${UNITS[@]}"; do
+    if systemctl list-unit-files "$u" --no-legend 2>/dev/null | grep -q "$u"; then
+      systemctl enable --now "$u" 2>/dev/null || true
+      echo "re-enabled: $u"
+    fi
+  done
+fi

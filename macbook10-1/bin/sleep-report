@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Measure one S3 sleep/wake cycle (duration, battery drain %/hr & W, hardware health).
+
+Usage:
+  macbook10-1/bin/sleep-report arm      # arm transient user watcher before closing lid
+  macbook10-1/bin/sleep-report status   # check whether armed
+  macbook10-1/bin/sleep-report show     # show latest measured sleep cycle
+  macbook10-1/bin/sleep-report history  # show all recorded cycles
+  macbook10-1/bin/sleep-report cancel   # disarm watcher
+
+Zero daemon overhead: `arm` starts a transient `systemd-run --user` oneshot that
+sleeps with userspace during S3, compares CLOCK_BOOTTIME vs CLOCK_MONOTONIC on
+wake, waits 12s for Wi-Fi/audio to settle, records the result, and exits.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+STATE_DIR = Path(os.environ.get(
+    'MACBOOK10_1_SLEEP_STATE',
+    Path.home() / '.local/state/macbook10-1/sleep-report',
+))
+ARMED = STATE_DIR / 'armed.json'
+LATEST = STATE_DIR / 'latest.json'
+HISTORY = STATE_DIR / 'history.jsonl'
+UNIT = 'macbook10-1-sleep-report.service'
+MAX_ARMED_SEC = 48 * 3600
+SETTLE_SEC = 12
+
+
+def read_text(path, default=''):
+    try:
+        return Path(path).read_text(encoding='utf-8').strip() or default
+    except OSError:
+        return default
+
+
+def read_num(path, scale=1.0):
+    try:
+        return int(read_text(path)) / scale
+    except ValueError:
+        return None
+
+
+def run_cmd(argv, timeout=5):
+    try:
+        res = subprocess.run(argv, text=True, capture_output=True, timeout=timeout, check=False)
+        return res.stdout.strip() if res.returncode == 0 else ''
+    except (OSError, subprocess.TimeoutExpired):
+        return ''
+
+
+def atomic_json(path, obj):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(obj, indent=2) + '\n', encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def battery_snapshot():
+    base = Path('/sys/class/power_supply/BAT0')
+    status = read_text(base / 'status', 'Unknown')
+    charge_now = read_num(base / 'charge_now')
+    charge_full = read_num(base / 'charge_full')
+    vmin = read_num(base / 'voltage_min_design')
+    temp_c = read_num(base / 'temp', 10.0)
+    pct = None
+    if charge_now is not None and charge_full and charge_full > 0:
+        pct = round(100.0 * charge_now / charge_full, 2)
+    else:
+        pct = read_num(base / 'capacity')
+    wh = None
+    if charge_now is not None and vmin is not None:
+        wh = round(charge_now * vmin / 1e12, 4)
+    return {
+        'status': status,
+        'percent': pct,
+        'wh': wh,
+        'temp_c': temp_c,
+    }
+
+
+def sleep_mode():
+    for tok in read_text('/sys/power/mem_sleep').split():
+        if tok.startswith('[') and tok.endswith(']'):
+            return tok[1:-1]
+    return 'unknown'
+
+
+def wifi_state():
+    out = run_cmd(['nmcli', '-t', '-f', 'TYPE,STATE', 'device', 'status'])
+    for line in out.splitlines():
+        if line.startswith('wifi:'):
+            return line.split(':', 1)[1]
+    return 'unavailable'
+
+
+def input_ok():
+    devs = read_text('/proc/bus/input/devices')
+    return {
+        'keyboard': 'Name="Apple SPI Keyboard"' in devs,
+        'touchpad': 'Name="Apple SPI Touchpad"' in devs,
+    }
+
+
+def audio_ok():
+    return bool(run_cmd(['pactl', 'get-default-sink'], timeout=3))
+
+
+def snapshot():
+    return {
+        'timestamp': time.time(),
+        'boot_id': read_text('/proc/sys/kernel/random/boot_id', 'unknown'),
+        'sleep_mode': sleep_mode(),
+        'nvme_d3cold': read_text('/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed', '?'),
+        'battery': battery_snapshot(),
+        'wifi': wifi_state(),
+        'input': input_ok(),
+        'audio': audio_ok(),
+    }
+
+
+def compute_report(before, after, sleep_sec):
+    hours = sleep_sec / 3600.0 if sleep_sec > 0 else 0.0
+    b0, b1 = before.get('battery') or {}, after.get('battery') or {}
+    pct_delta = None
+    pct_per_hr = None
+    if b0.get('percent') is not None and b1.get('percent') is not None:
+        pct_delta = round(b0['percent'] - b1['percent'], 2)
+        if hours > 0:
+            pct_per_hr = round(pct_delta / hours, 2)
+    wh_delta = None
+    watts = None
+    if b0.get('wh') is not None and b1.get('wh') is not None:
+        wh_delta = round(b0['wh'] - b1['wh'], 4)
+        if hours > 0:
+            watts = round(wh_delta / hours, 3)
+    return {
+        'sleep_seconds': round(sleep_sec, 1),
+        'sleep_mode': after.get('sleep_mode', 'unknown'),
+        'nvme_d3cold': after.get('nvme_d3cold', '?'),
+        'before': before,
+        'after': after,
+        'drain_percent': pct_delta,
+        'drain_percent_per_hour': pct_per_hr,
+        'drain_wh': wh_delta,
+        'drain_watts': watts,
+    }
+
+
+def format_duration(sec):
+    sec = int(round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    if h:
+        return f'{h}h {m:02d}m'
+    if m:
+        return f'{m}m {s:02d}s'
+    return f'{s}s'
+
+
+def print_report(rep):
+    dur = format_duration(rep.get('sleep_seconds', 0))
+    b0 = (rep.get('before') or {}).get('battery') or {}
+    b1 = (rep.get('after') or {}).get('battery') or {}
+    after = rep.get('after') or {}
+    print(f"Sleep cycle ({rep.get('sleep_mode', '?')}): {dur}")
+    if b0.get('percent') is not None and b1.get('percent') is not None:
+        line = f"  Battery: {b0['percent']:.1f}% -> {b1['percent']:.1f}%"
+        if rep.get('drain_percent_per_hour') is not None:
+            line += f"  ({rep['drain_percent']:+.2f}%, {rep['drain_percent_per_hour']:.2f}%/hr"
+            if rep.get('drain_watts') is not None:
+                line += f", {rep['drain_watts']:.2f} W"
+            line += ')'
+        print(line)
+    inp = after.get('input') or {}
+    print(
+        f"  Post-wake: wifi={after.get('wifi', '?')}  "
+        f"audio={'ok' if after.get('audio') else 'missing'}  "
+        f"kbd={'ok' if inp.get('keyboard') else 'missing'}  "
+        f"pad={'ok' if inp.get('touchpad') else 'missing'}  "
+        f"nvme_d3cold={rep.get('nvme_d3cold', '?')}"
+    )
+
+
+def watch():
+    before = snapshot()
+    atomic_json(ARMED, before)
+    base_gap = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+    deadline = time.monotonic() + MAX_ARMED_SEC
+    while time.monotonic() < deadline:
+        time.sleep(2.0)
+        cur_gap = time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+        slept = cur_gap - base_gap
+        if slept >= 5.0:
+            time.sleep(SETTLE_SEC)
+            after = snapshot()
+            rep = compute_report(before, after, slept)
+            atomic_json(LATEST, rep)
+            HISTORY.parent.mkdir(parents=True, exist_ok=True)
+            with HISTORY.open('a', encoding='utf-8') as f:
+                f.write(json.dumps(rep) + '\n')
+            ARMED.unlink(missing_ok=True)
+            return 0
+    ARMED.unlink(missing_ok=True)
+    return 0
+
+
+def cmd_arm():
+    subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
+    res = subprocess.run([
+        'systemd-run', '--user', '--collect', '--quiet',
+        f'--unit={UNIT}',
+        '--description=MacBook10,1 S3 sleep/battery report watcher',
+        sys.executable, os.path.realpath(__file__), '--watch',
+    ], capture_output=True, text=True)
+    if res.returncode != 0:
+        print(res.stderr or 'failed to arm sleep-report watcher', file=sys.stderr)
+        return 1
+    print('Armed sleep-report for the next suspend cycle. Close the lid; run `sleep-report show` after waking.')
+    return 0
+
+
+def cmd_cancel():
+    subprocess.run(['systemctl', '--user', 'stop', UNIT], capture_output=True)
+    ARMED.unlink(missing_ok=True)
+    print('Disarmed sleep-report watcher.')
+    return 0
+
+
+def cmd_status():
+    active = run_cmd(['systemctl', '--user', 'is-active', UNIT]) == 'active'
+    print(f"watcher: {'armed' if active else 'idle'}")
+    if LATEST.exists():
+        print('latest:')
+        print_report(json.loads(LATEST.read_text(encoding='utf-8')))
+    return 0
+
+
+def cmd_show():
+    if not LATEST.exists():
+        print('No recorded sleep cycle yet. Run `sleep-report arm` before closing the lid.')
+        return 0
+    print_report(json.loads(LATEST.read_text(encoding='utf-8')))
+    return 0
+
+
+def cmd_history():
+    if not HISTORY.exists():
+        print('No sleep history recorded yet.')
+        return 0
+    lines = [ln for ln in HISTORY.read_text(encoding='utf-8').splitlines() if ln.strip()]
+    for ln in lines[-10:]:
+        print_report(json.loads(ln))
+    return 0
+
+
+def main():
+    p = argparse.ArgumentParser(description='Measure S3 sleep duration and battery drain on MacBook10,1.')
+    p.add_argument('command', nargs='?', default='status',
+                   choices=['arm', 'status', 'show', 'history', 'cancel'])
+    p.add_argument('--watch', action='store_true', help=argparse.SUPPRESS)
+    args = p.parse_args()
+    if args.watch:
+        return watch()
+    return {
+        'arm': cmd_arm,
+        'status': cmd_status,
+        'show': cmd_show,
+        'history': cmd_history,
+        'cancel': cmd_cancel,
+    }[args.command]()
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())
