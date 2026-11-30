@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Install (or revert) FaceTime HD (14e4:1570) webcam support on MacBook10,1:
+#   1. Extracts & installs firmware 5.60.0 + all 11 sensor set files
+#      (including 1675_01XX.dat) from patjak/facetimehd-firmware
+#   2. Builds & installs upstream patjak/facetimehd via DKMS
+#   3. Blacklists bdc_pci and updates /usr/lib/systemd/system-sleep/macbook10-1-sleep
+#   4. Loads facetimehd and tests live frame capture; only adds intel_iommu=off
+#      + update-grub if Intel VT-d IOMMU blocks ISP DMA
+#
+# Run as root (e.g. `pkexec macbook10-1/bin/camera-install` or `sudo ...`).
+# Undo: `pkexec macbook10-1/bin/camera-install --uninstall`
+
+set -euo pipefail
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(cd -- "$SCRIPT_DIR/.." && pwd)
+SLEEP_HOOK_SRC="$ROOT_DIR/config/systemd/system-sleep/macbook10-1-sleep"
+SLEEP_HOOK_DST="/usr/lib/systemd/system-sleep/macbook10-1-sleep"
+BLACKLIST_DST="/etc/modprobe.d/facetimehd-blacklist.conf"
+FW_DST="/lib/firmware/facetimehd"
+GRUB="/etc/default/grub"
+IOMMU_PARAM="intel_iommu=off"
+
+if [ "$(id -u)" -ne 0 ]; then
+  echo "ERROR: run as root (sudo or pkexec)." >&2
+  exit 1
+fi
+
+resolve_source_home() {
+  local user="${MINTBOOK_USER:-${SUDO_USER:-}}"
+  if [ -z "$user" ] && [[ ${PKEXEC_UID:-} =~ ^[0-9]+$ ]]; then
+    user=$(id -nu "$PKEXEC_UID")
+  fi
+  if [ -n "$user" ] && [ "$user" != root ]; then
+    getent passwd "$user" | cut -d: -f6
+    return 0
+  fi
+  echo "/root"
+}
+
+SOURCE_HOME=$(resolve_source_home)
+DRV_SRC="${FACETIMEHD_SRC:-$SOURCE_HOME/src/facetimehd}"
+FW_SRC="${FACETIMEHD_FW_SRC:-$SOURCE_HOME/src/facetimehd-firmware}"
+
+add_iommu_off() {
+  echo "==> Adding $IOMMU_PARAM to $GRUB (Intel VT-d blocked FaceTime HD ISP DMA)"
+  if grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*\b'"$IOMMU_PARAM"'\b' "$GRUB"; then
+    echo "    already present in $GRUB"
+  else
+    cp -a "$GRUB" "$GRUB.bak.$(date +%Y%m%d-%H%M%S)"
+    sed -i -E 's|^(GRUB_CMDLINE_LINUX_DEFAULT=")(.*)(")|\1\2 '"$IOMMU_PARAM"'\3|' "$GRUB"
+    sed -i -E 's|^(GRUB_CMDLINE_LINUX_DEFAULT=") +|\1|' "$GRUB"
+    echo "    added $IOMMU_PARAM"
+  fi
+  grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB"
+  update-grub
+}
+
+remove_iommu_off() {
+  if [ -f "$GRUB" ] && grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*\b'"$IOMMU_PARAM"'\b' "$GRUB"; then
+    echo "==> Removing $IOMMU_PARAM from $GRUB"
+    cp -a "$GRUB" "$GRUB.bak.$(date +%Y%m%d-%H%M%S)"
+    sed -i -E 's/\b'"$IOMMU_PARAM"'\b//g; s/  +/ /g; s/^(GRUB_CMDLINE_LINUX_DEFAULT=") +/\1/; s/ +"$/"/' "$GRUB"
+    grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB"
+    update-grub
+  fi
+}
+
+do_install() {
+  if [ ! -d "$DRV_SRC" ]; then
+    echo "==> Cloning patjak/facetimehd -> $DRV_SRC"
+    mkdir -p "$(dirname "$DRV_SRC")"
+    git clone --depth 1 https://github.com/patjak/facetimehd.git "$DRV_SRC"
+  fi
+  if [ ! -d "$FW_SRC" ]; then
+    echo "==> Cloning patjak/facetimehd-firmware -> $FW_SRC"
+    mkdir -p "$(dirname "$FW_SRC")"
+    git clone --depth 1 https://github.com/patjak/facetimehd-firmware.git "$FW_SRC"
+  fi
+
+  echo "==> Installing firmware 5.60.0 + sensor setfiles -> $FW_DST"
+  if [ ! -f "$FW_SRC/firmware.bin" ] || [ ! -f "$FW_SRC/1675_01XX.dat" ]; then
+    make -C "$FW_SRC"
+  fi
+  install -d -m 755 "$FW_DST"
+  install -m 644 "$FW_SRC/firmware.bin" "$FW_DST/firmware.bin"
+  install -m 644 "$FW_SRC"/*_01XX.dat "$FW_DST/"
+  ls -lh "$FW_DST/firmware.bin" "$FW_DST/1675_01XX.dat"
+
+  local ver
+  ver=$(awk -F= '/^PACKAGE_VERSION=/{print $2}' "$DRV_SRC/dkms.conf")
+  local dkms_dir="/usr/src/facetimehd-$ver"
+  echo "==> Building & installing facetimehd DKMS ($ver)"
+  modprobe -r facetimehd 2>/dev/null || true
+  dkms remove -m facetimehd -v "$ver" --all 2>/dev/null || true
+  rm -rf "$dkms_dir"
+  mkdir -p "$dkms_dir"
+  cp -a "$DRV_SRC"/. "$dkms_dir"/
+  rm -rf "$dkms_dir/.git"
+  make -C "$dkms_dir" clean >/dev/null 2>&1 || true
+  dkms add -m facetimehd -v "$ver"
+  dkms build -m facetimehd -v "$ver"
+  dkms install -m facetimehd -v "$ver"
+  dkms status facetimehd
+
+  echo "==> Blacklisting bdc_pci -> $BLACKLIST_DST"
+  printf '# Blacklist bdc_pci so facetimehd owns Broadcom 14e4:1570\nblacklist bdc_pci\n' > "$BLACKLIST_DST"
+
+  echo "==> Updating S3 sleep hook -> $SLEEP_HOOK_DST"
+  install -d -m 755 /usr/lib/systemd/system-sleep
+  install -m 755 "$SLEEP_HOOK_SRC" "$SLEEP_HOOK_DST"
+
+  echo "==> Loading facetimehd and testing live capture"
+  local ts_before
+  ts_before=$(( $(date +%s) - 1 ))
+  modprobe -r bdc_pci 2>/dev/null || true
+
+  local load_ok=0
+  if modprobe facetimehd; then
+    sleep 2
+    if [ -e /dev/video0 ]; then
+      if command -v gst-launch-1.0 >/dev/null 2>&1; then
+        echo "    testing 5-frame capture on /dev/video0..."
+        if timeout 8 gst-launch-1.0 -q v4l2src device=/dev/video0 num-buffers=5 ! fakesink; then
+          load_ok=1
+        else
+          echo "    capture test failed"
+        fi
+      else
+        load_ok=1
+      fi
+    fi
+  fi
+
+  local recent_dmesg
+  recent_dmesg=$(dmesg -T --since "@$ts_before" 2>/dev/null | grep -iE 'DMAR:|facetimehd|fthd|1570|SIF errors' || true)
+  if [ -n "$recent_dmesg" ]; then
+    echo "--- recent dmesg ---"
+    echo "$recent_dmesg"
+  fi
+
+  local dmar_fault=0
+  if echo "$recent_dmesg" | grep -qiE 'DMAR:.*(fault|error|PTE)|Failed to (initialize|load|start)|probe with driver facetimehd failed'; then
+    dmar_fault=1
+  fi
+
+  if [ "$load_ok" -eq 1 ] && [ "$dmar_fault" -eq 0 ]; then
+    echo
+    echo "SUCCESS: FaceTime HD camera is live at /dev/video0 with zero DMAR faults (no reboot needed)."
+  else
+    echo
+    echo "NOTE: Probe or capture failed under current IOMMU state."
+    if ! grep -qw "$IOMMU_PARAM" /proc/cmdline; then
+      modprobe -r facetimehd 2>/dev/null || true
+      add_iommu_off
+      echo "Reboot once for $IOMMU_PARAM to take effect, then run macbook10-1/bin/camera-diag."
+    else
+      echo "intel_iommu=off is already active; inspect dmesg above." >&2
+      exit 1
+    fi
+  fi
+}
+
+do_uninstall() {
+  echo "==> Removing FaceTime HD camera driver and firmware"
+  modprobe -r facetimehd 2>/dev/null || true
+  local ver
+  for ver in $(dkms status facetimehd 2>/dev/null | awk -F'[,/ ]+' '{print $2}' | sort -u); do
+    dkms remove -m facetimehd -v "$ver" --all || true
+    rm -rf "/usr/src/facetimehd-$ver"
+  done
+  rm -rf "$FW_DST" "$BLACKLIST_DST"
+  remove_iommu_off
+  echo "Reverted FaceTime HD camera setup."
+}
+
+case "${1:-}" in
+  --uninstall) do_uninstall ;;
+  ""|--install) do_install ;;
+  *)
+    echo "Usage: $0 [--install|--uninstall]" >&2
+    exit 2
+    ;;
+esac

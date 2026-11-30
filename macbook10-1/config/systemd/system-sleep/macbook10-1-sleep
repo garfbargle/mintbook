@@ -6,6 +6,9 @@
 #    and reload it on resume. Leaving brcmfmac loaded across S3 leaves the chip
 #    wedged after wake (brcmf_msgbuf_query_dcmd timeouts / commonring -12) and
 #    causes the next suspend to abort in brcmf_pcie_pm_enter_D3 (-5).
+# 3. If the FaceTime HD camera driver (facetimehd) is loaded, unload it before
+#    S3/hibernate and reload it on resume so camera DMA/firmware state never
+#    interferes with sleep or wakes up wedged.
 #
 # Installed to /usr/lib/systemd/system-sleep/macbook10-1-sleep.
 # Undo: delete /usr/lib/systemd/system-sleep/macbook10-1-sleep.
@@ -13,6 +16,8 @@
 NVME_D3COLD=${MACBOOK10_1_NVME_D3COLD:-/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed}
 PROC_MODULES=${MACBOOK10_1_PROC_MODULES:-/proc/modules}
 MODPROBE=${MACBOOK10_1_MODPROBE:-modprobe}
+STATE_DIR=${MACBOOK10_1_SLEEP_STATE_DIR:-/run}
+FTHD_MARKER="$STATE_DIR/macbook10-1-sleep-facetimehd"
 
 disable_nvme_d3cold() {
   if [ -w "$NVME_D3COLD" ]; then
@@ -48,6 +53,30 @@ load_brcmfmac() {
   fi
 }
 
+unload_facetimehd() {
+  rm -f "$FTHD_MARKER"
+  if mod_loaded facetimehd; then
+    if timeout 15 "$MODPROBE" -r facetimehd; then
+      : > "$FTHD_MARKER"
+      echo "macbook10-1-sleep: pre $1: unloaded facetimehd"
+    else
+      echo "macbook10-1-sleep: warning: facetimehd busy/still loaded before $1" >&2
+    fi
+  fi
+}
+
+load_facetimehd() {
+  if [ -f "$FTHD_MARKER" ]; then
+    rm -f "$FTHD_MARKER"
+    "$MODPROBE" facetimehd || true
+    if mod_loaded facetimehd; then
+      echo "macbook10-1-sleep: post $1: reloaded facetimehd"
+    else
+      echo "macbook10-1-sleep: warning: facetimehd NOT loaded after $1" >&2
+    fi
+  fi
+}
+
 case "${2:-}" in
   suspend|hibernate|hybrid-sleep|suspend-then-hibernate) ;;
   *) exit 0 ;;
@@ -56,11 +85,13 @@ esac
 case "${1:-}" in
   pre)
     disable_nvme_d3cold
+    unload_facetimehd "$2"
     unload_brcmfmac "$2"
     ;;
   post)
     disable_nvme_d3cold
     load_brcmfmac "$2"
+    load_facetimehd "$2"
     ;;
 esac
 exit 0
