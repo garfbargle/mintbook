@@ -5,6 +5,7 @@ No sudo required. Checks palm rejection, NVMe D3cold sleep fix, CS4208 audio,
 Bluetooth, JIS->US keyboard mapping, Cinnamon CPU applet, zram, HiDPI, and
 battery/thermals.
 """
+import json
 import os
 import re
 import subprocess
@@ -191,11 +192,23 @@ def collect_checks():
         add('Desktop', 'Firefox HW video (AV1 off)', PASS if av1_off else WARN,
             'media.av1.enabled=false (hardware VP9/H.264)' if av1_off else 'run macbook10-1/bin/firefox-video')
 
-    rc_sc, sc_out, _ = run_cmd(['gsettings', 'get', 'org.cinnamon.desktop.keybindings.media-keys', 'area-screenshot'])
-    rc_sd, sd_out, _ = run_cmd(['gsettings', 'get', 'org.gnome.gnome-screenshot', 'auto-save-directory'])
-    sc_ok = rc_sc == 0 and '<Shift><Super>4' in sc_out and bool(sd_out.strip("'\""))
+    rc_cl, cl_out, _ = run_cmd(['gsettings', 'get', 'org.cinnamon.desktop.keybindings', 'custom-list'])
+    rc_ab, ab_out, _ = run_cmd([
+        'gsettings', 'get',
+        'org.cinnamon.desktop.keybindings.custom-keybinding:/org/cinnamon/desktop/keybindings/custom-keybindings/mintbook-shot-area/',
+        'binding',
+    ])
+    snap_ok = os.path.exists(os.path.expanduser('~/.local/bin/macbook10-1-snap'))
+    sc_ok = rc_cl == 0 and 'mintbook-shot-area' in cl_out and rc_ab == 0 and '<Shift><Super>4' in ab_out and snap_ok
+    sc_dir = '~/Desktop'
+    sc_cfg = os.path.expanduser('~/.config/mintbook/screenshot-keys.json')
+    if os.path.exists(sc_cfg):
+        try:
+            sc_dir = json.loads(read_text(sc_cfg)).get('save_dir', sc_dir)
+        except ValueError:
+            pass
     add('Desktop', 'Screenshot shortcuts', PASS if sc_ok else WARN,
-        f'Cmd+Shift+3/4/5 -> {sd_out.strip(chr(39))}' if sc_ok else 'run macbook10-1/bin/screenshot-keys')
+        f'Cmd+Shift+3/4/5 -> {sc_dir} (silent + toast)' if sc_ok else 'run macbook10-1/bin/screenshot-keys')
 
     _, sun_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-sun-theme.timer'])
     rc_cs, cs_out, _ = run_cmd(['gsettings', 'get', 'org.x.apps.portal', 'color-scheme'])

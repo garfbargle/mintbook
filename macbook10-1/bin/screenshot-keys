@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Configure Mac-style zero-dialog screenshot shortcuts on MacBook10,1 Cinnamon.
 
-MacBooks have no Print Screen key, so Mint's default Print / Shift+Print /
-Alt+Print screenshot shortcuts are unreachable. This adds secondary bindings
-directly to Cinnamon's native media-keys screenshot actions and sets the
-auto-save folder (default: ~/Desktop):
+Registers Cinnamon custom keybindings calling `macbook10-1-snap`, which saves
+straight to ~/Desktop (no Save dialog popup) and shows a sleek bottom-right
+Retina thumbnail toast with Copy button, right-click Copy to Clipboard, Open,
+Show in Folder, and persistent X11 clipboard ownership:
 
-  Cmd + Shift + 3        Full screen   -> auto-save to Desktop
-  Cmd + Shift + 4        Drag selection -> auto-save to Desktop
-  Cmd + Shift + 5        Active window -> auto-save to Desktop
-  Cmd + Ctrl + Shift + 3 Full screen   -> clipboard
-  Cmd + Ctrl + Shift + 4 Drag selection -> clipboard
-  Cmd + Ctrl + Shift + 5 Active window -> clipboard
+  Cmd + Shift + 3        Full screen    -> ~/Desktop + thumbnail toast
+  Cmd + Shift + 4        Drag selection -> ~/Desktop + thumbnail toast
+  Cmd + Shift + 5        Active window  -> ~/Desktop + thumbnail toast
+  Cmd + Ctrl + Shift + 3 Full screen    -> clipboard + brief toast
+  Cmd + Ctrl + Shift + 4 Drag selection -> clipboard + brief toast
+  Cmd + Ctrl + Shift + 5 Active window  -> clipboard + brief toast
 
 Usage:
   macbook10-1/bin/screenshot-keys [--dir ~/Desktop]
@@ -25,10 +25,14 @@ from pathlib import Path
 import subprocess
 import sys
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+KEYBIND_SCHEMA = 'org.cinnamon.desktop.keybindings'
+CUSTOM_SCHEMA = 'org.cinnamon.desktop.keybindings.custom-keybinding'
+CUSTOM_PREFIX = '/org/cinnamon/desktop/keybindings/custom-keybindings'
 MEDIA_SCHEMA = 'org.cinnamon.desktop.keybindings.media-keys'
 SHOT_SCHEMA = 'org.gnome.gnome-screenshot'
 
-ADD_BINDINGS = {
+OLD_MEDIA_ACCELS = {
     'screenshot': '<Shift><Super>3',
     'area-screenshot': '<Shift><Super>4',
     'window-screenshot': '<Shift><Super>5',
@@ -37,10 +41,24 @@ ADD_BINDINGS = {
     'window-screenshot-clip': '<Control><Shift><Super>5',
 }
 
+CUSTOM_SPECS = (
+    ('mintbook-shot-full', 'Mintbook Screenshot (Full Screen)', '--full', '<Shift><Super>3'),
+    ('mintbook-shot-area', 'Mintbook Screenshot (Selection)', '--area', '<Shift><Super>4'),
+    ('mintbook-shot-window', 'Mintbook Screenshot (Window)', '--window', '<Shift><Super>5'),
+    ('mintbook-shot-full-clip', 'Mintbook Screenshot (Full -> Clipboard)', '--full --clip', '<Control><Shift><Super>3'),
+    ('mintbook-shot-area-clip', 'Mintbook Screenshot (Selection -> Clipboard)', '--area --clip', '<Control><Shift><Super>4'),
+    ('mintbook-shot-window-clip', 'Mintbook Screenshot (Window -> Clipboard)', '--window --clip', '<Control><Shift><Super>5'),
+)
 
-def snapshot_path(home=None):
+
+def paths(home=None):
     base = Path(home) if home else Path.home()
-    return base / '.config/mintbook/screenshot-keys.json'
+    return {
+        'config': base / '.config/mintbook/screenshot-keys.json',
+        'bin': base / '.local/bin',
+        'snap': base / '.local/bin/macbook10-1-snap',
+        'toast': base / '.local/bin/macbook10-1-snap-toast',
+    }
 
 
 def gsettings_get(schema, key):
@@ -64,79 +82,116 @@ def format_gsettings_list(items):
     return '[' + ', '.join(repr(x) for x in items) + ']'
 
 
-def merge_binding(existing, accel):
-    items = list(existing)
-    if accel not in items:
-        items.append(accel)
-    return items
+def merge_list(existing, items_to_add):
+    out = list(existing)
+    for item in items_to_add:
+        if item not in out:
+            out.append(item)
+    return out
 
 
-def dir_to_uri(path_str):
-    return Path(path_str).expanduser().resolve().as_uri()
+def strip_list(existing, items_to_remove):
+    drop = set(items_to_remove)
+    return [x for x in existing if x not in drop]
 
 
-def apply_shortcuts(save_dir=None, home=None):
+def link_force(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def apply_shortcuts(save_dir=None, home=None, enable_live=True):
+    p = paths(home)
     target_dir = Path(save_dir).expanduser().resolve() if save_dir else (
         (Path(home) if home else Path.home()) / 'Desktop'
     )
     target_dir.mkdir(parents=True, exist_ok=True)
-    target_uri = target_dir.as_uri()
 
-    snap = snapshot_path(home)
-    if not snap.exists():
-        snap.parent.mkdir(parents=True, exist_ok=True)
-        orig = {
-            'bindings': {k: gsettings_get(MEDIA_SCHEMA, k) for k in ADD_BINDINGS},
-            'auto_save_directory': gsettings_get(SHOT_SCHEMA, 'auto-save-directory'),
-        }
-        snap.write_text(json.dumps(orig, indent=2) + '\n', encoding='utf-8')
+    link_force(SCRIPT_DIR / 'snap', p['snap'])
+    link_force(SCRIPT_DIR / 'snap-toast', p['toast'])
 
-    for key, accel in ADD_BINDINGS.items():
-        cur = parse_gsettings_list(gsettings_get(MEDIA_SCHEMA, key))
-        merged = merge_binding(cur, accel)
-        gsettings_set(MEDIA_SCHEMA, key, format_gsettings_list(merged))
+    p['config'].parent.mkdir(parents=True, exist_ok=True)
+    cfg = {}
+    if p['config'].exists():
+        try:
+            cfg = json.loads(p['config'].read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            cfg = {}
+    cfg['save_dir'] = str(target_dir)
+    p['config'].write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
 
-    gsettings_set(SHOT_SCHEMA, 'auto-save-directory', target_uri)
-    print(f'Configured Cmd+Shift+3/4/5 (+ Ctrl for clipboard) -> auto-save to {target_dir}')
+    if enable_live:
+        # Remove any old media-keys Super+Shift+3/4/5 bindings so custom bindings own them cleanly
+        for key, accel in OLD_MEDIA_ACCELS.items():
+            cur = parse_gsettings_list(gsettings_get(MEDIA_SCHEMA, key))
+            cleaned = [x for x in cur if x != accel]
+            if cleaned != cur:
+                gsettings_set(MEDIA_SCHEMA, key, format_gsettings_list(cleaned))
+        gsettings_set(SHOT_SCHEMA, 'auto-save-directory', target_dir.as_uri())
+
+        custom_ids = [spec[0] for spec in CUSTOM_SPECS]
+        cur_custom = parse_gsettings_list(gsettings_get(KEYBIND_SCHEMA, 'custom-list'))
+        for cid, name, flags, accel in CUSTOM_SPECS:
+            schema_path = f'{CUSTOM_SCHEMA}:{CUSTOM_PREFIX}/{cid}/'
+            gsettings_set(schema_path, 'name', name)
+            gsettings_set(schema_path, 'command', f'{p["snap"]} {flags}')
+            gsettings_set(schema_path, 'binding', format_gsettings_list([accel]))
+        merged = merge_list(cur_custom, custom_ids)
+        gsettings_set(KEYBIND_SCHEMA, 'custom-list', format_gsettings_list(merged))
+
+    print(f'Configured silent Cmd+Shift+3/4/5 (+ Ctrl clipboard) -> {target_dir} + thumbnail toast')
     return 0
 
 
-def check_shortcuts():
-    missing = []
-    for key, accel in ADD_BINDINGS.items():
-        cur = parse_gsettings_list(gsettings_get(MEDIA_SCHEMA, key))
-        if accel not in cur:
-            missing.append(f'{key} missing {accel}')
-    auto_dir = ast.literal_eval(gsettings_get(SHOT_SCHEMA, 'auto-save-directory'))
-    if not auto_dir:
-        missing.append('auto-save-directory not set')
-    if missing:
-        print('NOT APPLIED: ' + '; '.join(missing))
+def check_shortcuts(home=None):
+    p = paths(home)
+    issues = []
+    if not p['snap'].exists() or not p['toast'].exists():
+        issues.append('snap/snap-toast symlinks missing')
+    cur_custom = parse_gsettings_list(gsettings_get(KEYBIND_SCHEMA, 'custom-list'))
+    for cid, _name, _flags, accel in CUSTOM_SPECS:
+        if cid not in cur_custom:
+            issues.append(f'{cid} not in custom-list')
+            continue
+        schema_path = f'{CUSTOM_SCHEMA}:{CUSTOM_PREFIX}/{cid}/'
+        b = parse_gsettings_list(gsettings_get(schema_path, 'binding'))
+        if accel not in b:
+            issues.append(f'{cid} missing {accel}')
+    if issues:
+        print('NOT APPLIED: ' + '; '.join(issues))
         return 1
-    print(f'OK: Cmd+Shift+3/4/5 (+ Ctrl clip) active -> {auto_dir}')
+    save_dir = json.loads(p['config'].read_text(encoding='utf-8')).get('save_dir', '~/Desktop') if p['config'].exists() else '~/Desktop'
+    print(f'OK: silent Cmd+Shift+3/4/5 (+ Ctrl clip) -> {save_dir} + bottom-right toast')
     return 0
 
 
-def revert_shortcuts(home=None):
-    snap = snapshot_path(home)
-    if snap.exists():
-        orig = json.loads(snap.read_text(encoding='utf-8'))
-        for key, raw_val in orig.get('bindings', {}).items():
-            gsettings_set(MEDIA_SCHEMA, key, raw_val)
-        gsettings_set(SHOT_SCHEMA, 'auto-save-directory',
-                      ast.literal_eval(orig.get('auto_save_directory', "''")))
-        snap.unlink(missing_ok=True)
-    else:
-        for key, accel in ADD_BINDINGS.items():
-            cur = [x for x in parse_gsettings_list(gsettings_get(MEDIA_SCHEMA, key)) if x != accel]
-            gsettings_set(MEDIA_SCHEMA, key, format_gsettings_list(cur))
+def revert_shortcuts(home=None, enable_live=True):
+    p = paths(home)
+    if enable_live:
+        custom_ids = [spec[0] for spec in CUSTOM_SPECS]
+        cur_custom = parse_gsettings_list(gsettings_get(KEYBIND_SCHEMA, 'custom-list'))
+        gsettings_set(KEYBIND_SCHEMA, 'custom-list', format_gsettings_list(strip_list(cur_custom, custom_ids)))
+        for cid in custom_ids:
+            schema_path = f'{CUSTOM_SCHEMA}:{CUSTOM_PREFIX}/{cid}/'
+            subprocess.run(['gsettings', 'reset-recursively', schema_path], check=False)
+        for key, accel in OLD_MEDIA_ACCELS.items():
+            cur = parse_gsettings_list(gsettings_get(MEDIA_SCHEMA, key))
+            cleaned = [x for x in cur if x != accel]
+            if cleaned != cur:
+                gsettings_set(MEDIA_SCHEMA, key, format_gsettings_list(cleaned))
         gsettings_set(SHOT_SCHEMA, 'auto-save-directory', '')
-    print('Reverted Cinnamon screenshot shortcuts and auto-save directory.')
+
+    p['snap'].unlink(missing_ok=True)
+    p['toast'].unlink(missing_ok=True)
+    p['config'].unlink(missing_ok=True)
+    print('Reverted Cinnamon screenshot shortcuts and toast helpers.')
     return 0
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description='Configure Mac-style screenshot shortcuts on Cinnamon.')
+    parser = argparse.ArgumentParser(description='Configure silent Mac-style screenshot shortcuts on Cinnamon.')
     parser.add_argument('--dir', default=None, help='Auto-save directory (default: ~/Desktop)')
     parser.add_argument('--check', action='store_true', help='Verify bindings without changing them')
     parser.add_argument('--revert', action='store_true', help='Restore original Cinnamon screenshot settings')
