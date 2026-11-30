@@ -336,5 +336,75 @@ class MintdropInstallTests(unittest.TestCase):
         self.assertFalse(any('mintbook-drop@garfbargle' in x for x in removed))
 
 
+class ScreenshotAndSunThemeTests(unittest.TestCase):
+    def test_screenshot_binding_merge_idempotent(self):
+        mod = load_script('screenshot_keys_mod', ROOT / 'bin/screenshot-keys')
+        merged = mod.merge_binding(['<Shift>Print'], '<Shift><Super>4')
+        self.assertEqual(merged, ['<Shift>Print', '<Shift><Super>4'])
+        self.assertEqual(mod.merge_binding(merged, '<Shift><Super>4'), merged)
+        self.assertEqual(
+            mod.parse_gsettings_list("['Print', '<Shift><Super>3']"),
+            ['Print', '<Shift><Super>3'],
+        )
+
+    def test_sun_theme_tokyo_november_sunrise_sunset_and_phase(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+
+        mod = load_script('sun_theme_mod', ROOT / 'bin/sun-theme')
+        sr, ss = mod.compute_sun_times(dt.date(2026, 11, 30), 35.6762, 139.6503, 'Asia/Tokyo')
+        self.assertIsNotNone(sr)
+        self.assertIsNotNone(ss)
+        # Tokyo late November: sunrise ~06:31, sunset ~16:29 JST
+        self.assertEqual(sr.hour, 6)
+        self.assertTrue(20 <= sr.minute <= 45, f'unexpected Tokyo sunrise: {sr}')
+        self.assertEqual(ss.hour, 16)
+        self.assertTrue(20 <= ss.minute <= 45, f'unexpected Tokyo sunset: {ss}')
+
+        tz = ZoneInfo('Asia/Tokyo')
+        self.assertEqual(mod.solar_phase(dt.datetime(2026, 11, 30, 10, 0, tzinfo=tz), 35.6762, 139.6503, 'Asia/Tokyo')[0], 'day')
+        self.assertEqual(mod.solar_phase(dt.datetime(2026, 11, 30, 18, 0, tzinfo=tz), 35.6762, 139.6503, 'Asia/Tokyo')[0], 'night')
+
+    def test_sun_theme_derives_matching_mint_theme_pairs(self):
+        mod = load_script('sun_theme_mod', ROOT / 'bin/sun-theme')
+        self.assertEqual(mod.derive_theme_pair('Mint-Y'), ('Mint-Y', 'Mint-Y-Dark'))
+        self.assertEqual(mod.derive_theme_pair('Mint-Y-Dark'), ('Mint-Y', 'Mint-Y-Dark'))
+        self.assertEqual(mod.derive_theme_pair('Mint-Y-Pink'), ('Mint-Y-Pink', 'Mint-Y-Dark-Pink'))
+        self.assertEqual(mod.derive_theme_pair('Mint-Y-Dark-Aqua'), ('Mint-Y-Aqua', 'Mint-Y-Dark-Aqua'))
+        self.assertEqual(mod.derive_theme_pair('Mint-L-Darker-Blue'), ('Mint-L-Blue', 'Mint-L-Dark-Blue'))
+
+    def test_sun_theme_install_uninstall_and_respects_manual_override(self):
+        import datetime as dt
+        from zoneinfo import ZoneInfo
+
+        mod = load_script('sun_theme_mod', ROOT / 'bin/sun-theme')
+        with tempfile.TemporaryDirectory() as tmp:
+            mod.install_timer(lat=35.6762, lon=139.6503, tz_name='Asia/Tokyo', home=tmp, enable_live=False)
+            p = mod.paths(tmp)
+            self.assertTrue((p['units'] / mod.SERVICE_NAME).exists())
+            self.assertTrue((p['units'] / mod.TIMER_NAME).exists())
+            self.assertTrue(p['bin'].is_symlink())
+
+            tz = ZoneInfo('Asia/Tokyo')
+            noon = dt.datetime(2026, 11, 30, 12, 0, tzinfo=tz)
+            evening = dt.datetime(2026, 11, 30, 18, 0, tzinfo=tz)
+            # First run in daytime -> wants change
+            r1 = mod.run_auto(home=tmp, now=noon, dry_run=True)
+            self.assertTrue(r1['changed'])
+            self.assertEqual(r1['mode'], 'light')
+            # Simulate recorded day phase (e.g. user manually switched during day)
+            mod.save_state({'last_phase': 'day', 'last_mode': 'dark'}, home=tmp)
+            r2 = mod.run_auto(home=tmp, now=noon, dry_run=True)
+            self.assertFalse(r2['changed'])
+            # Once sunset arrives -> phase flips to night -> triggers switch
+            r3 = mod.run_auto(home=tmp, now=evening, dry_run=True)
+            self.assertTrue(r3['changed'])
+            self.assertEqual(r3['mode'], 'dark')
+
+            mod.uninstall_timer(home=tmp, enable_live=False)
+            self.assertFalse((p['units'] / mod.TIMER_NAME).exists())
+            self.assertFalse(p['config'].exists())
+
+
 if __name__ == '__main__':
     unittest.main()

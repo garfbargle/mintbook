@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""Automatic sunrise/sunset Light <-> Dark mode switcher for Cinnamon.
+
+Pure Python, zero network calls, zero external dependencies, zero idle daemon.
+Computes exact local sunrise and sunset via the NOAA solar position equations
+from the system timezone (or configured lat/lon) and switches Cinnamon's
+official Light/Dark theme keys in sync (GTK, Cinnamon shell, XApp portal, and
+GNOME color-scheme so Firefox/GTK4/web pages switch too).
+
+Manual overrides are respected: if you manually switch Light/Dark mid-day, the
+timer will not revert your choice until the next sunrise or sunset transition.
+
+Usage:
+  macbook10-1/bin/sun-theme install [--lat LAT --lon LON]
+  macbook10-1/bin/sun-theme status
+  macbook10-1/bin/sun-theme auto [--force]
+  macbook10-1/bin/sun-theme light | dark
+  macbook10-1/bin/sun-theme uninstall
+"""
+import argparse
+import datetime as dt
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import sys
+from zoneinfo import ZoneInfo
+
+# Representative coordinates for common IANA timezones (override with --lat/--lon)
+TZ_COORDS = {
+    'Asia/Tokyo': (35.6762, 139.6503),
+    'Asia/Seoul': (37.5665, 126.9780),
+    'Asia/Shanghai': (31.2304, 121.4737),
+    'Asia/Taipei': (25.0330, 121.5654),
+    'Asia/Singapore': (1.3521, 103.8198),
+    'Australia/Sydney': (-33.8688, 151.2093),
+    'America/New_York': (40.7128, -74.0060),
+    'America/Chicago': (41.8781, -87.6298),
+    'America/Denver': (39.7392, -104.9903),
+    'America/Los_Angeles': (34.0522, -118.2437),
+    'America/Toronto': (43.6532, -79.3832),
+    'America/Vancouver': (49.2827, -123.1207),
+    'Europe/London': (51.5074, -0.1278),
+    'Europe/Paris': (48.8566, 2.3522),
+    'Europe/Berlin': (52.5200, 13.4050),
+    'Europe/Amsterdam': (52.3676, 4.9041),
+    'Europe/Madrid': (40.4168, -3.7038),
+    'Europe/Rome': (41.9028, 12.4964),
+    'Pacific/Honolulu': (21.3069, -157.8583),
+    'Pacific/Auckland': (-36.8485, 174.7633),
+}
+
+SERVICE_NAME = 'macbook10-1-sun-theme.service'
+TIMER_NAME = 'macbook10-1-sun-theme.timer'
+
+
+def paths(home=None):
+    base = Path(home) if home else Path.home()
+    return {
+        'config': base / '.config/mintbook/sun-theme.json',
+        'state': base / '.local/state/mintbook/sun-theme-state.json',
+        'bin': base / '.local/bin/macbook10-1-sun-theme',
+        'units': base / '.config/systemd/user',
+    }
+
+
+def detect_timezone():
+    tz_env = os.environ.get('TZ')
+    if tz_env:
+        return tz_env.lstrip(':')
+    etc_tz = Path('/etc/timezone')
+    if etc_tz.exists():
+        txt = etc_tz.read_text(encoding='utf-8').strip()
+        if txt:
+            return txt
+    try:
+        link = os.readlink('/etc/localtime')
+        if 'zoneinfo/' in link:
+            return link.split('zoneinfo/', 1)[1]
+    except OSError:
+        pass
+    return 'UTC'
+
+
+def default_coords_for_tz(tz_name):
+    if tz_name in TZ_COORDS:
+        return TZ_COORDS[tz_name]
+    # Fallback: estimate longitude from UTC offset, mid-northern latitude
+    now = dt.datetime.now(ZoneInfo(tz_name))
+    offset_hours = (now.utcoffset() or dt.timedelta()).total_seconds() / 3600.0
+    return (35.0, max(-180.0, min(180.0, offset_hours * 15.0)))
+
+
+def compute_sun_times(day_date, lat, lon, tz_name):
+    """Return (sunrise_dt, sunset_dt) in local tz using NOAA solar equations.
+
+    Uses standard civil-horizon solar zenith (90.833 deg, accounting for solar
+    radius and atmospheric refraction). Returns (None, None) in polar day/night.
+    """
+    tz = ZoneInfo(tz_name)
+    zenith = 90.833
+    n = day_date.timetuple().tm_yday
+    lng_hour = lon / 15.0
+
+    def calc(is_sunrise):
+        t = n + ((6.0 - lng_hour) / 24.0 if is_sunrise else (18.0 - lng_hour) / 24.0)
+        mean_anom = (0.9856 * t) - 3.289
+        true_lon = (
+            mean_anom
+            + 1.916 * math.sin(math.radians(mean_anom))
+            + 0.020 * math.sin(math.radians(2 * mean_anom))
+            + 282.634
+        ) % 360.0
+
+        ra = math.degrees(math.atan(0.91764 * math.tan(math.radians(true_lon)))) % 360.0
+        l_quad = math.floor(true_lon / 90.0) * 90.0
+        ra_quad = math.floor(ra / 90.0) * 90.0
+        ra = (ra + (l_quad - ra_quad)) / 15.0
+
+        sin_dec = 0.39782 * math.sin(math.radians(true_lon))
+        cos_dec = math.cos(math.asin(sin_dec))
+
+        cos_h = (
+            math.cos(math.radians(zenith)) - (sin_dec * math.sin(math.radians(lat)))
+        ) / (cos_dec * math.cos(math.radians(lat)))
+        if cos_h > 1.0 or cos_h < -1.0:
+            return None
+
+        h_deg = (360.0 - math.degrees(math.acos(cos_h))) if is_sunrise else math.degrees(math.acos(cos_h))
+        h_hours = h_deg / 15.0
+        local_mean = h_hours + ra - (0.06571 * t) - 6.622
+        utc_hours = (local_mean - lng_hour) % 24.0
+
+        # Build UTC datetime near day_date and convert to target local tz
+        base_utc = dt.datetime(day_date.year, day_date.month, day_date.day, tzinfo=dt.timezone.utc)
+        cand = base_utc + dt.timedelta(hours=utc_hours)
+        local_dt = cand.astimezone(tz)
+        if local_dt.date() < day_date:
+            local_dt = (cand + dt.timedelta(days=1)).astimezone(tz)
+        elif local_dt.date() > day_date:
+            local_dt = (cand - dt.timedelta(days=1)).astimezone(tz)
+        return local_dt
+
+    return calc(True), calc(False)
+
+
+def solar_phase(now, lat, lon, tz_name):
+    """Return ('day'|'night', sunrise_dt, sunset_dt) for local datetime `now`."""
+    local_now = now.astimezone(ZoneInfo(tz_name))
+    sunrise, sunset = compute_sun_times(local_now.date(), lat, lon, tz_name)
+    if sunrise is None or sunset is None:
+        return ('day' if 6 <= local_now.hour < 18 else 'night'), sunrise, sunset
+    phase = 'day' if (sunrise <= local_now < sunset) else 'night'
+    return phase, sunrise, sunset
+
+
+def derive_theme_pair(current_theme):
+    """Derive matching (light_theme, dark_theme) preserving Mint-Y/Mint-L accents."""
+    name = (current_theme or 'Mint-Y').strip().strip("'\"")
+    for prefix in ('Mint-Y', 'Mint-L'):
+        if name == prefix:
+            return prefix, f'{prefix}-Dark'
+        if name == f'{prefix}-Dark' or name == f'{prefix}-Darker':
+            return prefix, f'{prefix}-Dark'
+        if name.startswith(f'{prefix}-Darker-'):
+            accent = name[len(f'{prefix}-Darker-'):]
+            return f'{prefix}-{accent}', f'{prefix}-Dark-{accent}'
+        if name.startswith(f'{prefix}-Dark-'):
+            accent = name[len(f'{prefix}-Dark-'):]
+            return f'{prefix}-{accent}', f'{prefix}-Dark-{accent}'
+        if name.startswith(f'{prefix}-'):
+            accent = name[len(f'{prefix}-'):]
+            return f'{prefix}-{accent}', f'{prefix}-Dark-{accent}'
+    return 'Mint-Y', 'Mint-Y-Dark'
+
+
+def gsettings_get(schema, key, default=''):
+    try:
+        res = subprocess.run(
+            ['gsettings', 'get', schema, key],
+            capture_output=True, text=True, timeout=3,
+        )
+        if res.returncode == 0:
+            return res.stdout.strip().strip("'\"")
+    except OSError:
+        pass
+    return default
+
+
+def gsettings_set(schema, key, value):
+    subprocess.run(['gsettings', 'set', schema, key, value], check=False, timeout=3)
+
+
+def apply_mode(mode, light_theme=None, dark_theme=None):
+    """Apply 'light' or 'dark' across Cinnamon, GTK, XApp portal, and GNOME."""
+    if not light_theme or not dark_theme:
+        cur = gsettings_get('org.cinnamon.desktop.interface', 'gtk-theme', 'Mint-Y')
+        light_theme, dark_theme = derive_theme_pair(cur)
+
+    if mode == 'dark':
+        theme = dark_theme
+        scheme = 'prefer-dark'
+    else:
+        theme = light_theme
+        scheme = 'prefer-light'
+
+    gsettings_set('org.x.apps.portal', 'color-scheme', scheme)
+    gsettings_set('org.gnome.desktop.interface', 'color-scheme', scheme)
+    gsettings_set('org.cinnamon.desktop.interface', 'gtk-theme', theme)
+    gsettings_set('org.gnome.desktop.interface', 'gtk-theme', theme)
+    gsettings_set('org.cinnamon.theme', 'name', theme)
+    return theme, scheme
+
+
+def load_config(home=None):
+    p = paths(home)['config']
+    tz_name = detect_timezone()
+    lat, lon = default_coords_for_tz(tz_name)
+    cfg = {'timezone': tz_name, 'lat': lat, 'lon': lon}
+    if p.exists():
+        cfg.update(json.loads(p.read_text(encoding='utf-8')))
+    return cfg
+
+
+def save_config(cfg, home=None):
+    p = paths(home)['config']
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
+
+
+def load_state(home=None):
+    p = paths(home)['state']
+    if p.exists():
+        try:
+            return json.loads(p.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def save_state(state, home=None):
+    p = paths(home)['state']
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
+
+
+def run_auto(force=False, home=None, now=None, dry_run=False):
+    cfg = load_config(home)
+    tz_name = cfg['timezone']
+    lat, lon = float(cfg['lat']), float(cfg['lon'])
+    cur_now = now or dt.datetime.now(ZoneInfo(tz_name))
+    phase, sunrise, sunset = solar_phase(cur_now, lat, lon, tz_name)
+    desired_mode = 'light' if phase == 'day' else 'dark'
+
+    state = load_state(home)
+    last_phase = state.get('last_phase')
+    if not force and last_phase == phase:
+        return {'changed': False, 'phase': phase, 'mode': desired_mode, 'sunrise': sunrise, 'sunset': sunset}
+
+    if not dry_run:
+        apply_mode(desired_mode, cfg.get('light_theme'), cfg.get('dark_theme'))
+        state['last_phase'] = phase
+        state['last_mode'] = desired_mode
+        state['updated_at'] = cur_now.isoformat(timespec='seconds')
+        save_state(state, home)
+    return {'changed': True, 'phase': phase, 'mode': desired_mode, 'sunrise': sunrise, 'sunset': sunset}
+
+
+def install_timer(lat=None, lon=None, tz_name=None, home=None, enable_live=True):
+    p = paths(home)
+    tz = tz_name or detect_timezone()
+    d_lat, d_lon = default_coords_for_tz(tz)
+    cfg = load_config(home)
+    cfg['timezone'] = tz
+    cfg['lat'] = float(lat) if lat is not None else float(cfg.get('lat', d_lat))
+    cfg['lon'] = float(lon) if lon is not None else float(cfg.get('lon', d_lon))
+
+    if enable_live:
+        cur_gtk = gsettings_get('org.cinnamon.desktop.interface', 'gtk-theme', 'Mint-Y')
+        light_t, dark_t = derive_theme_pair(cur_gtk)
+        cfg.setdefault('light_theme', light_t)
+        cfg.setdefault('dark_theme', dark_t)
+    save_config(cfg, home)
+
+    p['bin'].parent.mkdir(parents=True, exist_ok=True)
+    if p['bin'].exists() or p['bin'].is_symlink():
+        p['bin'].unlink()
+    p['bin'].symlink_to(Path(__file__).resolve())
+
+    p['units'].mkdir(parents=True, exist_ok=True)
+    service_text = (
+        '[Unit]\n'
+        'Description=MacBook10,1 sunrise/sunset Light <-> Dark theme switcher\n\n'
+        '[Service]\n'
+        'Type=oneshot\n'
+        f'ExecStart={p["bin"]} auto\n'
+    )
+    timer_text = (
+        '[Unit]\n'
+        'Description=Check sunrise/sunset Light <-> Dark mode every 5 minutes\n\n'
+        '[Timer]\n'
+        'OnStartupSec=5s\n'
+        'OnCalendar=*:0/5\n'
+        'AccuracySec=30s\n'
+        'Persistent=true\n\n'
+        '[Install]\n'
+        'WantedBy=timers.target\n'
+    )
+    (p['units'] / SERVICE_NAME).write_text(service_text, encoding='utf-8')
+    (p['units'] / TIMER_NAME).write_text(timer_text, encoding='utf-8')
+
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True)
+        subprocess.run(['systemctl', '--user', 'enable', '--now', TIMER_NAME], check=True)
+        res = run_auto(force=True, home=home)
+        sr = res['sunrise'].strftime('%H:%M') if res['sunrise'] else 'n/a'
+        ss = res['sunset'].strftime('%H:%M') if res['sunset'] else 'n/a'
+        print(f"Installed sun-theme timer ({tz}, {cfg['lat']:.2f}N, {cfg['lon']:.2f}E)")
+        print(f"  Today's sun : sunrise {sr} · sunset {ss}")
+        print(f"  Active now  : {res['mode']} mode ({cfg.get('light_theme')} <-> {cfg.get('dark_theme')})")
+    return 0
+
+
+def uninstall_timer(home=None, enable_live=True):
+    p = paths(home)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'disable', '--now', TIMER_NAME], check=False)
+    (p['units'] / TIMER_NAME).unlink(missing_ok=True)
+    (p['units'] / SERVICE_NAME).unlink(missing_ok=True)
+    p['bin'].unlink(missing_ok=True)
+    p['state'].unlink(missing_ok=True)
+    p['config'].unlink(missing_ok=True)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+    print('Uninstalled sunrise/sunset theme switcher.')
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Sunrise/sunset Light <-> Dark mode switcher for Cinnamon.')
+    sub = parser.add_subparsers(dest='cmd')
+
+    p_inst = sub.add_parser('install', help='Install and enable the systemd user timer')
+    p_inst.add_argument('--lat', type=float, default=None, help='Latitude in degrees (+N / -S)')
+    p_inst.add_argument('--lon', type=float, default=None, help='Longitude in degrees (+E / -W)')
+    p_inst.add_argument('--tz', default=None, help='IANA timezone (default: system timezone)')
+
+    sub.add_parser('uninstall', help='Disable and remove the systemd user timer and config')
+    sub.add_parser('status', help='Show today sunrise/sunset and active mode')
+
+    p_auto = sub.add_parser('auto', help='Apply theme for current solar phase (respects manual overrides)')
+    p_auto.add_argument('--force', action='store_true', help='Apply even if phase did not change')
+
+    sub.add_parser('light', help='Switch to Light mode now (sticks until sunset)')
+    sub.add_parser('dark', help='Switch to Dark mode now (sticks until sunrise)')
+
+    args = parser.parse_args(argv)
+    cmd = args.cmd or 'status'
+
+    if cmd == 'install':
+        return install_timer(lat=args.lat, lon=args.lon, tz_name=args.tz)
+    if cmd == 'uninstall':
+        return uninstall_timer()
+    if cmd in ('light', 'dark'):
+        cfg = load_config()
+        theme, scheme = apply_mode(cmd, cfg.get('light_theme'), cfg.get('dark_theme'))
+        # Record current solar phase so the 5-min timer respects manual choice until next transition
+        tz = cfg['timezone']
+        now = dt.datetime.now(ZoneInfo(tz))
+        phase, _, _ = solar_phase(now, float(cfg['lat']), float(cfg['lon']), tz)
+        st = load_state()
+        st['last_phase'] = phase
+        st['last_mode'] = cmd
+        st['updated_at'] = now.isoformat(timespec='seconds')
+        save_state(st)
+        print(f'Switched to {cmd} mode ({theme}, {scheme}).')
+        return 0
+    if cmd == 'auto':
+        res = run_auto(force=args.force)
+        if res['changed']:
+            print(f"Switched to {res['mode']} mode (phase={res['phase']}).")
+        return 0
+
+    # status
+    cfg = load_config()
+    tz = cfg['timezone']
+    now = dt.datetime.now(ZoneInfo(tz))
+    phase, sr, ss = solar_phase(now, float(cfg['lat']), float(cfg['lon']), tz)
+    cur_gtk = gsettings_get('org.cinnamon.desktop.interface', 'gtk-theme', '?')
+    cur_scheme = gsettings_get('org.x.apps.portal', 'color-scheme', '?')
+    _, timer_st = '', 'inactive'
+    try:
+        r = subprocess.run(['systemctl', '--user', 'is-active', TIMER_NAME], capture_output=True, text=True)
+        timer_st = r.stdout.strip() or 'inactive'
+    except OSError:
+        pass
+    print(f"Timezone   : {tz} ({cfg['lat']:.2f}, {cfg['lon']:.2f})")
+    print(f"Today's sun: sunrise {sr.strftime('%H:%M') if sr else 'n/a'} · sunset {ss.strftime('%H:%M') if ss else 'n/a'} (now: {phase})")
+    print(f"Theme      : {cur_gtk} · portal={cur_scheme}")
+    print(f"Timer      : {timer_st} ({TIMER_NAME})")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

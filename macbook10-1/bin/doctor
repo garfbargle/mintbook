@@ -191,6 +191,18 @@ def collect_checks():
         add('Desktop', 'Firefox HW video (AV1 off)', PASS if av1_off else WARN,
             'media.av1.enabled=false (hardware VP9/H.264)' if av1_off else 'run macbook10-1/bin/firefox-video')
 
+    rc_sc, sc_out, _ = run_cmd(['gsettings', 'get', 'org.cinnamon.desktop.keybindings.media-keys', 'area-screenshot'])
+    rc_sd, sd_out, _ = run_cmd(['gsettings', 'get', 'org.gnome.gnome-screenshot', 'auto-save-directory'])
+    sc_ok = rc_sc == 0 and '<Shift><Super>4' in sc_out and bool(sd_out.strip("'\""))
+    add('Desktop', 'Screenshot shortcuts', PASS if sc_ok else WARN,
+        f'Cmd+Shift+3/4/5 -> {sd_out.strip(chr(39))}' if sc_ok else 'run macbook10-1/bin/screenshot-keys')
+
+    _, sun_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-sun-theme.timer'])
+    rc_cs, cs_out, _ = run_cmd(['gsettings', 'get', 'org.x.apps.portal', 'color-scheme'])
+    add('Desktop', 'Sunrise/sunset theme', PASS if sun_active == 'active' else WARN,
+        f'timer active · portal={cs_out.strip(chr(39))}' if sun_active == 'active'
+        else 'run macbook10-1/bin/sun-theme install')
+
     # --- Memory / Zram & Thermals ---
     swaps = read_text('/proc/swaps')
     add('System', 'Zram swap', PASS if '/dev/zram' in swaps else WARN,
