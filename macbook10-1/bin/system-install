@@ -6,6 +6,8 @@
 #   3. Zram swap:      /etc/systemd/zram-generator.conf (zstd, ram/2)
 #   4. Login HiDPI:    enable-hidpi=on in /etc/lightdm/slick-greeter.conf
 #   5. Helper pkgs:    libinput-tools, xdotool, systemd-zram-generator
+#   6. HWP boost:      /etc/tmpfiles.d/macbook10-1-hwp.conf (hwp_dynamic_boost=1
+#                      + sudo-writable per-CPU EPP for user-space input-boost)
 #
 # Run with root (e.g., `sudo macbook10-1/bin/system-install` or via `pkexec`).
 # Undo: `sudo macbook10-1/bin/system-install --uninstall`
@@ -32,6 +34,9 @@ THERMAL_MOD_DST="/etc/modules-load.d/macbook10-1-thermal.conf"
 
 THERMAL_DROPIN_SRC="$ROOT_DIR/config/systemd/thermald-wait-sensors.conf"
 THERMAL_DROPIN_DST="/etc/systemd/system/thermald.service.d/10-wait-sensors.conf"
+
+HWP_TMPFILES_SRC="$ROOT_DIR/config/tmpfiles.d/macbook10-1-hwp.conf"
+HWP_TMPFILES_DST="/etc/tmpfiles.d/macbook10-1-hwp.conf"
 
 GREETER_CONF="/etc/lightdm/slick-greeter.conf"
 NVME_SYSFS="/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed"
@@ -109,6 +114,11 @@ do_install() {
   systemctl daemon-reload
   systemctl restart thermald.service || true
 
+  echo "==> Installing HWP dynamic boost & EPP permissions -> $HWP_TMPFILES_DST"
+  install -d -m 755 /etc/tmpfiles.d
+  install -m 644 "$HWP_TMPFILES_SRC" "$HWP_TMPFILES_DST"
+  systemd-tmpfiles --create "$HWP_TMPFILES_DST" 2>/dev/null || true
+
   echo "==> Enabling HiDPI in $GREETER_CONF"
   enable_greeter_hidpi
 
@@ -125,6 +135,10 @@ do_uninstall() {
   rm -f "$ZRAM_DST"
   rm -f "$THERMAL_MOD_DST" "$THERMAL_DROPIN_DST"
   rmdir /etc/systemd/system/thermald.service.d 2>/dev/null || true
+  rm -f "$HWP_TMPFILES_DST"
+  if [ -w /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost ]; then
+    echo 0 > /sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost 2>/dev/null || true
+  fi
   revert_greeter_hidpi
   systemctl daemon-reload
   echo "Reverted. Log out once for Xorg/libinput to reload."
