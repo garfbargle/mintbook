@@ -134,8 +134,31 @@ def collect_checks():
 
     # --- Bluetooth ---
     hci_exists = os.path.exists('/sys/class/bluetooth/hci0')
-    add('Wireless', 'Bluetooth adapter (hci0)', PASS if hci_exists else FAIL,
-        'present (BCM4350 UART on serial1-0)' if hci_exists else 'missing')
+    rc_hci, hci_out, _ = run_cmd(['hciconfig', 'hci0'])
+    bd_m = re.search(r'BD Address:\s*([0-9A-Fa-f:]{17})', hci_out) if rc_hci == 0 else None
+    bd_addr = bd_m.group(1) if bd_m else ''
+    if hci_exists and bd_addr and bd_addr != '00:00:00:00:00:00':
+        bt_state = 'UP' if 'UP RUNNING' in hci_out else 'ready'
+        add('Wireless', 'Bluetooth adapter (hci0)', PASS,
+            f'{bt_state} ({bd_addr}, BCM4350 UART)')
+    elif hci_exists:
+        add('Wireless', 'Bluetooth adapter (hci0)', WARN,
+            'present on serial1-0 but uninitialized (00:00:00:00:00:00 — reload hci_uart or cold boot)')
+    else:
+        add('Wireless', 'Bluetooth adapter (hci0)', FAIL, 'missing')
+
+    # --- Quick Share / Mintdrop ---
+    _, sock_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'mintbook-drop.socket'])
+    avahi_ok = os.path.exists('/etc/avahi/services/mintdrop.service')
+    nemo_ok = os.path.exists(os.path.expanduser('~/.local/share/nemo/actions/mintbook-mintdrop.nemo_action'))
+    drop_applet_ok = os.path.exists(os.path.expanduser(
+        '~/.local/share/cinnamon/applets/mintbook-drop@garfbargle/applet.js'))
+    if sock_active == 'active' and nemo_ok and drop_applet_ok:
+        add('Sharing', 'Mintdrop & Quick Share', PASS if avahi_ok else WARN,
+            f'socket :8771 active · Nemo + panel applet · avahi={"yes" if avahi_ok else "no"}')
+    else:
+        add('Sharing', 'Mintdrop & Quick Share', WARN,
+            'not installed (run macbook10-1/bin/mintdrop-install)')
 
     # --- Cinnamon CPU Applet ---
     applet_js = os.path.expanduser(

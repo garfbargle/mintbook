@@ -21,6 +21,7 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 | **FaceTime HD webcam** | Broadcom `14e4:1570` (`03:00.0`) has no in-tree V4L2 driver | [`bin/camera-install`](bin/camera-install) extracts firmware `5.60.0` + `1675_01XX.dat` setfile, installs upstream `patjak/facetimehd` via DKMS (848×588 @ 30 fps with active VT-d IOMMU), and protects S3 sleep |
 | **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
 | **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
+| **Quick Share (`mintdrop`)** | Native LAN + Android Quick Share file & link sharing with zero idle daemon | [`bin/mintdrop-install`](bin/mintdrop-install) arms systemd socket `:8771`, Nemo right-click **"Send with Mintdrop"**, and panel icon [`mintbook-drop@garfbargle`](applet/mintbook-drop@garfbargle/) |
 | **Video decode** | YouTube serves AV1 (software `dav1d` CPU burn on fanless i7-7Y75) even though Intel HD 615 decodes VP9/H.264/HEVC in silicon | [`bin/firefox-video`](bin/firefox-video) disables AV1 only in Firefox `user.js` so YouTube serves hardware-decoded VP9/H.264 |
 | **Thermals & polish** | `thermald` starts before `coretemp`/`intel_rapl_msr` load (runs blind with zero zones); tiny 1× login box; 2 GB disk swapfile only; `ModemManager` spams logs | Early `modules-load.d` + `thermald` drop-in, `enable-hidpi=on`, `zstd` zram (`ram / 2`), optional [`bin/service-trim`](bin/service-trim), and [`bin/sleep-report`](bin/sleep-report) |
 
@@ -40,7 +41,10 @@ macbook10-1/bin/touchpad-feel
 # 3. Native Cinnamon CPU Activity Graph applet + glass process popup
 macbook10-1/bin/cpu-applet-install
 
-# 4. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
+# 4. Mintdrop + Android Quick Share (socket :8771, Nemo action, Cinnamon panel icon)
+macbook10-1/bin/mintdrop-install
+
+# 5. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
 macbook10-1/bin/firefox-video
 ```
 
@@ -55,6 +59,9 @@ sudo macbook10-1/bin/audio-install
 
 # FaceTime HD webcam (firmware 5.60.0 + 1675_01XX.dat + patjak/facetimehd DKMS)
 sudo macbook10-1/bin/camera-install
+
+# Mintdrop Avahi LAN advertisement (uses GUI pkexec prompt)
+macbook10-1/bin/mintdrop-install --advert
 
 # Optional: disable unused ModemManager / switcheroo-control / kerneloops
 sudo macbook10-1/bin/service-trim
@@ -81,6 +88,7 @@ Every change is cleanly reversible:
 macbook10-1/bin/jis-keys revert
 macbook10-1/bin/touchpad-feel --revert
 macbook10-1/bin/cpu-applet-install --uninstall
+macbook10-1/bin/mintdrop-install --revert
 macbook10-1/bin/firefox-video --undo
 sudo macbook10-1/bin/service-trim --undo
 sudo macbook10-1/bin/camera-install --uninstall
