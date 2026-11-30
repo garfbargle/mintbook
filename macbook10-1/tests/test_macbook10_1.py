@@ -136,6 +136,7 @@ class ConfigAndSleepHookTests(unittest.TestCase):
             env['MACBOOK10_1_NVME_D3COLD'] = str(fake_d3cold)
             env['MACBOOK10_1_PROC_MODULES'] = str(fake_modules)
             env['MACBOOK10_1_MODPROBE'] = str(fake_modprobe)
+            env['MACBOOK10_1_SLEEP_STATE_DIR'] = tmp
 
             res_pre = subprocess.run(
                 [str(hook), 'pre', 'suspend'],
@@ -160,10 +161,49 @@ class ConfigAndSleepHookTests(unittest.TestCase):
                 'brcmfmac',
             ])
 
+    def test_sleep_hook_unloads_and_reloads_facetimehd_when_loaded(self):
+        hook = ROOT / 'config/systemd/system-sleep/macbook10-1-sleep'
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_d3cold = Path(tmp) / 'd3cold_allowed'
+            fake_d3cold.write_text('0\n', encoding='utf-8')
+            fake_modules = Path(tmp) / 'modules'
+            fake_modules.write_text(
+                'facetimehd 122880 0 - Live 0x0\nbrcmfmac 536576 0 - Live 0x0\n',
+                encoding='utf-8',
+            )
+            call_log = Path(tmp) / 'modprobe.log'
+            fake_modprobe = Path(tmp) / 'modprobe'
+            fake_modprobe.write_text(
+                f'#!/bin/sh\necho "$@" >> "{call_log}"\n',
+                encoding='utf-8',
+            )
+            fake_modprobe.chmod(0o755)
+            env = dict(os.environ)
+            env['MACBOOK10_1_NVME_D3COLD'] = str(fake_d3cold)
+            env['MACBOOK10_1_PROC_MODULES'] = str(fake_modules)
+            env['MACBOOK10_1_MODPROBE'] = str(fake_modprobe)
+            env['MACBOOK10_1_SLEEP_STATE_DIR'] = tmp
+
+            subprocess.run([str(hook), 'pre', 'suspend'], env=env, capture_output=True, text=True, check=True)
+            self.assertTrue((Path(tmp) / 'macbook10-1-sleep-facetimehd').exists())
+            subprocess.run([str(hook), 'post', 'suspend'], env=env, capture_output=True, text=True, check=True)
+            self.assertFalse((Path(tmp) / 'macbook10-1-sleep-facetimehd').exists())
+
+            calls = call_log.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(calls, [
+                '-r facetimehd',
+                '-r brcmfmac',
+                'brcmfmac_wcc',
+                'brcmfmac',
+                'facetimehd',
+            ])
+
     def test_shell_scripts_pass_syntax_check(self):
         for rel in (
             'bin/system-install',
             'bin/audio-install',
+            'bin/camera-install',
+            'bin/camera-diag',
             'bin/firefox-video',
             'bin/service-trim',
             'config/systemd/system-sleep/macbook10-1-sleep',

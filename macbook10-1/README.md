@@ -17,7 +17,8 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 |---|---|---|
 | **Palm rejection** | `Apple SPI Keyboard` reports `Vendor=0000`, so libinput's stock `MatchVendor=0x05AC` quirk never fires and Disable-While-Typing is a no-op | [`config/libinput/local-overrides.quirks`](config/libinput/local-overrides.quirks) marks keyboard internal + sets pad `112×69 mm` |
 | **Wake from sleep** | Apple S3X NVMe (`0000:01:00.0`) enters PCIe `D3cold` in S3 and hangs on resume; Broadcom `brcmfmac` (`0000:02:00.0`) firmware wedges across S3 (`msgbuf` timeouts / `commonring -12`) and blocks the next suspend | [`macbook10-1-nvme-sleep.service`](config/systemd/macbook10-1-nvme-sleep.service) + [`macbook10-1-sleep`](config/systemd/system-sleep/macbook10-1-sleep) keep NVMe `d3cold_allowed=0` and unload/reload `brcmfmac` across sleep |
-| **Internal speakers** | Cirrus `CS4208` (`106b:6600`) leaves digital speaker amp (`0x0a` → `0x1d`) uninitialized; speakers silent | [`bin/audio-install`](bin/audio-install) builds upstream `leifliddy/macbook12-audio-driver` via DKMS (Ubuntu HWE 7.0) + WirePlumber 0.4 soft-mixer Lua rule |
+| **Internal speakers & mic** | Cirrus `CS4208` (`106b:6600`) leaves digital speaker amp (`0x0a` → `0x1d`) uninitialized; speakers silent (stereo internal mic works natively) | [`bin/audio-install`](bin/audio-install) builds upstream `leifliddy/macbook12-audio-driver` via DKMS (Ubuntu HWE 7.0) + WirePlumber 0.4 soft-mixer Lua rule (scales both speakers and mic) |
+| **FaceTime HD webcam** | Broadcom `14e4:1570` (`03:00.0`) has no in-tree V4L2 driver | [`bin/camera-install`](bin/camera-install) extracts firmware `5.60.0` + `1675_01XX.dat` setfile, installs upstream `patjak/facetimehd` via DKMS (848×588 @ 30 fps with active VT-d IOMMU), and protects S3 sleep |
 | **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
 | **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
 | **Video decode** | YouTube serves AV1 (software `dav1d` CPU burn on fanless i7-7Y75) even though Intel HD 615 decodes VP9/H.264/HEVC in silicon | [`bin/firefox-video`](bin/firefox-video) disables AV1 only in Firefox `user.js` so YouTube serves hardware-decoded VP9/H.264 |
@@ -43,24 +44,28 @@ macbook10-1/bin/firefox-video
 ### System fixes (root via `sudo` or GUI `pkexec`)
 
 ```bash
-# Palm rejection, NVMe D3cold + Wi-Fi S3 hook, thermald RAPL/coretemp fix, zram, login HiDPI
+# Palm rejection, NVMe D3cold + Wi-Fi/camera S3 hook, thermald RAPL/coretemp fix, zram, login HiDPI
 sudo macbook10-1/bin/system-install
 
 # Internal speakers (CS4208 DKMS driver + WirePlumber 0.4 softvol)
 sudo macbook10-1/bin/audio-install
 
+# FaceTime HD webcam (firmware 5.60.0 + 1675_01XX.dat + patjak/facetimehd DKMS)
+sudo macbook10-1/bin/camera-install
+
 # Optional: disable unused ModemManager / switcheroo-control / kerneloops
 sudo macbook10-1/bin/service-trim
 ```
 
-Log out once for palm rejection (`libinput` quirk) to take effect, and reboot once to load the CS4208 speaker DKMS module.
+Log out once for palm rejection (`libinput` quirk) to take effect, and reboot once to load the CS4208 speaker DKMS module (the camera loads live without rebooting when VT-d IOMMU succeeds).
 
 ### Verify & Measure
 
 ```bash
-macbook10-1/bin/doctor              # read-only health check (no sudo)
-macbook10-1/bin/sleep-report arm    # arm before closing lid to measure overnight S3 drain
-macbook10-1/bin/sleep-report show   # show duration, %/hr, W, and post-wake health
+macbook10-1/bin/doctor                  # read-only health check (no sudo)
+macbook10-1/bin/camera-diag --capture   # FaceTime HD driver/firmware + 5-frame capture test
+macbook10-1/bin/sleep-report arm        # arm before closing lid to measure overnight S3 drain
+macbook10-1/bin/sleep-report show       # show duration, %/hr, W, and post-wake health
 ```
 
 ---
@@ -74,6 +79,7 @@ macbook10-1/bin/jis-keys revert
 macbook10-1/bin/cpu-applet-install --uninstall
 macbook10-1/bin/firefox-video --undo
 sudo macbook10-1/bin/service-trim --undo
+sudo macbook10-1/bin/camera-install --uninstall
 sudo macbook10-1/bin/system-install --uninstall
 sudo macbook10-1/bin/audio-install --uninstall
 ```

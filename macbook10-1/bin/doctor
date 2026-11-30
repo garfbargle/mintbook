@@ -102,6 +102,27 @@ def collect_checks():
         PASS if 'api.alsa.soft-mixer' in wp_text else FAIL,
         wp_lua if wp_text else f'missing {wp_lua}')
 
+    rc_mic, mic_out, _ = run_cmd(['wpctl', 'inspect', '@DEFAULT_AUDIO_SOURCE@'])
+    mic_ok = rc_mic == 0 and 'alsa_input.pci-0000_00_1f.3.analog-stereo' in mic_out
+    rc_boost, boost_out, _ = run_cmd(['amixer', '-c', '0', 'sget', 'Internal Mic Boost'])
+    boost_m = re.search(r'\[([0-9.]+dB)\]', boost_out) if rc_boost == 0 else None
+    boost_str = f' · boost {boost_m.group(1)}' if boost_m else ''
+    add('Audio', 'Internal microphone', PASS if mic_ok else WARN,
+        f'CS4208 stereo active{boost_str}' if mic_ok else 'default source not CS4208 internal mic')
+
+    # --- Camera ---
+    fw_bin = os.path.exists('/lib/firmware/facetimehd/firmware.bin')
+    fw_set = os.path.exists('/lib/firmware/facetimehd/1675_01XX.dat')
+    cam_mod = 'facetimehd ' in read_text('/proc/modules')
+    cam_dev = os.path.exists('/dev/video0')
+    if fw_bin and fw_set and cam_mod and cam_dev:
+        add('Camera', 'FaceTime HD (14e4:1570)', PASS, '/dev/video0 · firmware 5.60.0 + 1675_01XX.dat')
+    elif fw_bin or cam_mod:
+        add('Camera', 'FaceTime HD (14e4:1570)', WARN,
+            f'fw={"yes" if (fw_bin and fw_set) else "no"}, mod={"yes" if cam_mod else "no"}, /dev/video0={"yes" if cam_dev else "no"}')
+    else:
+        add('Camera', 'FaceTime HD (14e4:1570)', WARN, 'not installed (run macbook10-1/bin/camera-install)')
+
     # --- Bluetooth ---
     hci_exists = os.path.exists('/sys/class/bluetooth/hci0')
     add('Wireless', 'Bluetooth adapter (hci0)', PASS if hci_exists else FAIL,
