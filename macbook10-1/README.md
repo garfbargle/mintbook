@@ -18,6 +18,7 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 | **Palm rejection & smooth scroll** | `Apple SPI Keyboard` reports `Vendor=0000` (so stock DWT never fires); touchpad scroll distance `15` is jumpy and Firefox lacks `MOZ_USE_XINPUT2=1` pixel scrolling | [`config/libinput/local-overrides.quirks`](config/libinput/local-overrides.quirks) fixes DWT + [`bin/touchpad-feel`](bin/touchpad-feel) sets scroll distance `30` and `MOZ_USE_XINPUT2=1` |
 | **Wake from sleep** | Apple S3X NVMe (`0000:01:00.0`) enters PCIe `D3cold` in S3 and hangs on resume; Broadcom `brcmfmac` (`0000:02:00.0`) firmware wedges across S3 (`msgbuf` timeouts / `commonring -12`) and blocks the next suspend | [`macbook10-1-nvme-sleep.service`](config/systemd/macbook10-1-nvme-sleep.service) + [`macbook10-1-sleep`](config/systemd/system-sleep/macbook10-1-sleep) keep NVMe `d3cold_allowed=0` and unload/reload `brcmfmac` across sleep |
 | **Internal speakers & mic** | Cirrus `CS4208` (`106b:6600`) leaves digital speaker amp (`0x0a` → `0x1d`) uninitialized, and S3 deep sleep resets firmware coefficients, pin defaults, and converter `0x0a` 4-channel count (`0x03` → `0x00`) | [`bin/audio-install`](bin/audio-install) builds upstream `leifliddy/macbook12-audio-driver` via DKMS with [`cs4208-s3-snapshot-resume.patch`](config/audio/cs4208-s3-snapshot-resume.patch) (snapshots firmware state at probe and restores on S3 resume) + WirePlumber 0.4 soft-mixer Lua rule |
+| **USB-C HDMI audio** | USB-C DP-to-HDMI hubs (e.g. Anker `CS52xx` bridges) report `ext_flag=0` in EDID block 0 even when a valid CEA-861 HDMI audio block exists at DDC bytes 128–255, leaving `eld_valid=0` and hiding HDMI in Sound | [`bin/hdmi-edid-fix`](bin/hdmi-edid-fix) + [`90-macbook10-1-hdmi-edid.rules`](config/udev/90-macbook10-1-hdmi-edid.rules) + [`macbook10-1-hdmi-edid.service`](config/systemd/macbook10-1-hdmi-edid.service) auto-repair the hidden CEA-861 block via debugfs `edid_override` on boot/hotplug and reset cleanly on disconnect |
 | **FaceTime HD webcam** | Broadcom `14e4:1570` (`03:00.0`) has no in-tree V4L2 driver | [`bin/camera-install`](bin/camera-install) extracts firmware `5.60.0` + `1675_01XX.dat` setfile, installs upstream `patjak/facetimehd` via DKMS (848×588 @ 30 fps with active VT-d IOMMU), and protects S3 sleep |
 | **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
 | **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
@@ -64,6 +65,9 @@ sudo macbook10-1/bin/system-install
 
 # Internal speakers (CS4208 DKMS driver + WirePlumber 0.4 softvol)
 sudo macbook10-1/bin/audio-install
+
+# USB-C HDMI audio auto-repair (udev + boot service for hubs with EDID ext_flag=0)
+sudo macbook10-1/bin/hdmi-edid-fix --install
 
 # FaceTime HD webcam (firmware 5.60.0 + 1675_01XX.dat + patjak/facetimehd DKMS)
 sudo macbook10-1/bin/camera-install

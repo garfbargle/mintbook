@@ -464,6 +464,48 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
         installer = (ROOT / 'bin/audio-install').read_text(encoding='utf-8')
         self.assertIn('cs4208-s3-snapshot-resume.patch', installer)
 
+    def test_hdmi_edid_hidden_cea_repair_and_configs(self):
+        mod = load_script('hdmi_edid_fix', ROOT / 'bin/hdmi-edid-fix')
+
+        # Build a realistic 128-byte block 0 with ext_flag=0 (like Anker CS52xx)
+        b0 = bytearray(128)
+        b0[:8] = b'\x00\xff\xff\xff\xff\xff\xff\x00'
+        b0[8:12] = b'\x48\xf4\x11\x52'  # RGT 0x5211
+        b0[126] = 0
+        b0[127] = (-sum(b0[:127])) & 0xFF
+
+        # Valid CEA-861 Rev 3 block 1 with Basic Audio + 2ch LPCM + HDMI VSDB
+        b1 = bytearray(128)
+        b1[0:18] = bytes([
+            0x02, 0x03, 0x12, 0x41,
+            0x23, 0x09, 0x07, 0x07,
+            0x83, 0x01, 0x00, 0x00,
+            0x65, 0x03, 0x0C, 0x00, 0x10, 0x00,
+        ])
+        b1[127] = (-sum(b1[:127])) & 0xFF
+
+        repaired = mod.repair_edid_hidden_cea(bytes(b0 + b1))
+        self.assertIsNotNone(repaired)
+        self.assertEqual(len(repaired), 256)
+        self.assertEqual(repaired[126], 1)
+        self.assertEqual(sum(repaired[:128]) % 256, 0)
+        self.assertEqual(sum(repaired[128:256]) % 256, 0)
+        self.assertEqual(repaired[128:256], bytes(b1))
+
+        # Already-valid ext_flag=1 must be left untouched (returns None)
+        self.assertIsNone(mod.repair_edid_hidden_cea(repaired))
+
+        # Non-audio monitor (zeroed or wrapped block 1) must be left untouched
+        self.assertIsNone(mod.repair_edid_hidden_cea(bytes(b0) + bytes(128)))
+        self.assertIsNone(mod.repair_edid_hidden_cea(bytes(b0) + bytes(b0)))
+
+        # Systemd unit and udev rule reference the installed helper cleanly
+        svc = (ROOT / 'config/systemd/macbook10-1-hdmi-edid.service').read_text(encoding='utf-8')
+        udev = (ROOT / 'config/udev/90-macbook10-1-hdmi-edid.rules').read_text(encoding='utf-8')
+        self.assertIn('/usr/local/sbin/macbook10-1-hdmi-edid-fix', svc)
+        self.assertIn('macbook10-1-hdmi-edid.service', udev)
+        self.assertIn('SUBSYSTEM=="drm"', udev)
+
 
 if __name__ == '__main__':
     unittest.main()
