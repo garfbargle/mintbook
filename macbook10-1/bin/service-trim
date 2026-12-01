@@ -1,14 +1,22 @@
 #!/usr/bin/env bash
-# service-trim — disable background daemons for hardware MacBook10,1 does not have.
+# service-trim — disable unused background daemons & noisy polling on MacBook10,1.
 #
-#   macbook10-1/bin/service-trim --check    # read-only status (no root needed)
-#   sudo macbook10-1/bin/service-trim       # disable & stop
-#   sudo macbook10-1/bin/service-trim --undo # re-enable & start
+#   macbook10-1/bin/service-trim --check        # read-only status (no root needed)
+#   macbook10-1/bin/service-trim --user         # stop mintreport-tray 10s /proc polling (no root)
+#   macbook10-1/bin/service-trim --user --undo  # restore mintreport-tray automonitor
+#   sudo macbook10-1/bin/service-trim           # disable & stop unused system units
+#   sudo macbook10-1/bin/service-trim --undo    # re-enable & start system units
 #
 # Deliberately narrow and zero-downside:
+#   System:
 #   - ModemManager.service       (no cellular modem; logs errors on every Wi-Fi wake)
 #   - switcheroo-control.service (single Intel HD 615 GPU; no hybrid GPU)
 #   - kerneloops.service         (legacy crash uploader)
+#   - casper-md5check.service    (Mint Live ISO leftover; fails on every boot)
+#   User:
+#   - com.linuxmint.report automonitor=false
+#       Stops mintreport-tray from calling psutil.process_iter() twice every 10s
+#       (~91 ms/tick = ~5 min CPU/day), while keeping daily system reports on.
 #
 # Leaves printing (cups), Bluetooth, Avahi, firewall (ufw), thermald, and
 # power-profiles-daemon completely untouched.
@@ -19,15 +27,35 @@ UNITS=(
   ModemManager.service
   switcheroo-control.service
   kerneloops.service
+  casper-md5check.service
 )
 
 MODE=apply
-case "${1-}" in
-  --check) MODE=check ;;
-  --undo)  MODE=undo ;;
-  ""|--apply) MODE=apply ;;
-  *) echo "usage: $0 [--check|--apply|--undo]" >&2; exit 2 ;;
-esac
+SCOPE=system
+for arg in "$@"; do
+  case "$arg" in
+    --check) MODE=check ;;
+    --undo)  MODE=undo ;;
+    --apply) MODE=apply ;;
+    --user)  SCOPE=user ;;
+    *) echo "usage: $0 [--check|--apply|--undo] [--user]" >&2; exit 2 ;;
+  esac
+done
+
+restart_mintreport_tray() {
+  if pgrep -u "$(id -u)" -x mintreport-tray >/dev/null 2>&1; then
+    pkill -u "$(id -u)" -x mintreport-tray || true
+    sleep 0.2
+    if [ -x /usr/lib/linuxmint/mintreport/tray.py ]; then
+      if command -v systemd-run >/dev/null 2>&1; then
+        systemd-run --user --collect --quiet /usr/lib/linuxmint/mintreport/tray.py 2>/dev/null || \
+          setsid -f /usr/lib/linuxmint/mintreport/tray.py >/dev/null 2>&1 </dev/null
+      else
+        setsid -f /usr/lib/linuxmint/mintreport/tray.py >/dev/null 2>&1 </dev/null
+      fi
+    fi
+  fi
+}
 
 if [ "$MODE" = check ]; then
   for u in "${UNITS[@]}"; do
@@ -35,11 +63,29 @@ if [ "$MODE" = check ]; then
     ac=$(systemctl is-active "$u" 2>/dev/null || true)
     printf '  %-28s enabled=%-10s active=%s\n' "$u" "${en:-missing}" "${ac:-inactive}"
   done
+  if command -v gsettings >/dev/null 2>&1; then
+    am=$(gsettings get com.linuxmint.report automonitor 2>/dev/null || echo unavailable)
+    ar=$(gsettings get com.linuxmint.report autorefresh 2>/dev/null || echo unavailable)
+    printf '  %-28s automonitor=%-7s autorefresh=%s\n' "mintreport-tray (user)" "$am" "$ar"
+  fi
+  exit 0
+fi
+
+if [ "$SCOPE" = user ]; then
+  if [ "$MODE" = apply ]; then
+    gsettings set com.linuxmint.report automonitor false
+    restart_mintreport_tray
+    echo "disabled: com.linuxmint.report automonitor (daily autorefresh kept on)"
+  else
+    gsettings set com.linuxmint.report automonitor true
+    restart_mintreport_tray
+    echo "re-enabled: com.linuxmint.report automonitor"
+  fi
   exit 0
 fi
 
 if [ "$(id -u)" -ne 0 ]; then
-  echo "ERROR: run as root (sudo or pkexec) for --apply / --undo." >&2
+  echo "ERROR: run as root (sudo or pkexec) for system --apply / --undo, or pass --user." >&2
   exit 1
 fi
 
@@ -47,6 +93,7 @@ if [ "$MODE" = apply ]; then
   for u in "${UNITS[@]}"; do
     if systemctl list-unit-files "$u" --no-legend 2>/dev/null | grep -q "$u"; then
       systemctl disable --now "$u" 2>/dev/null || true
+      systemctl reset-failed "$u" 2>/dev/null || true
       echo "disabled: $u"
     fi
   done

@@ -21,9 +21,11 @@ Usage:
 import argparse
 import ast
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 KEYBIND_SCHEMA = 'org.cinnamon.desktop.keybindings'
@@ -31,6 +33,7 @@ CUSTOM_SCHEMA = 'org.cinnamon.desktop.keybindings.custom-keybinding'
 CUSTOM_PREFIX = '/org/cinnamon/desktop/keybindings/custom-keybindings'
 MEDIA_SCHEMA = 'org.cinnamon.desktop.keybindings.media-keys'
 SHOT_SCHEMA = 'org.gnome.gnome-screenshot'
+GWL_SPICE_REL = '.config/cinnamon/spices/grouped-window-list@cinnamon.org'
 
 OLD_MEDIA_ACCELS = {
     'screenshot': '<Shift><Super>3',
@@ -58,7 +61,78 @@ def paths(home=None):
         'bin': base / '.local/bin',
         'snap': base / '.local/bin/macbook10-1-snap',
         'toast': base / '.local/bin/macbook10-1-snap-toast',
+        'gwl_dir': base / GWL_SPICE_REL,
     }
+
+
+def write_json_atomic(path, data, indent=2):
+    tmp = path.with_name(f'.{path.name}.tmp.{os.getpid()}')
+    tmp.write_text(json.dumps(data, indent=indent) + '\n', encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def gwl_spice_files(home=None):
+    d = paths(home)['gwl_dir']
+    if not d.is_dir():
+        return []
+    return sorted(p for p in d.glob('*.json') if p.is_file())
+
+
+def find_gwl_hotkey_conflicts(home=None):
+    """Return grouped-window-list config filenames with super-num-hotkeys enabled."""
+    conflicts = []
+    for path in gwl_spice_files(home):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        entry = data.get('super-num-hotkeys')
+        if isinstance(entry, dict) and entry.get('value'):
+            conflicts.append(path.name)
+    return conflicts
+
+
+def disable_gwl_super_num_hotkeys(home=None, cfg=None):
+    """Disable grouped-window-list super-num-hotkeys (<Super><Shift>1..9) cleanly.
+
+    Records prior values in cfg['prev_gwl_super_num_hotkeys'] once so --revert
+    restores the exact pre-existing user preference.
+    """
+    modified = []
+    prev_map = cfg.setdefault('prev_gwl_super_num_hotkeys', {}) if cfg is not None else {}
+    for path in gwl_spice_files(home):
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        entry = data.get('super-num-hotkeys')
+        if isinstance(entry, dict) and entry.get('value'):
+            prev_map.setdefault(path.name, entry.get('value'))
+            entry['value'] = False
+            write_json_atomic(path, data, indent=4)
+            modified.append(path.name)
+    return modified
+
+
+def restore_gwl_super_num_hotkeys(home=None, cfg=None):
+    """Restore grouped-window-list super-num-hotkeys saved before applying."""
+    prev_map = (cfg or {}).get('prev_gwl_super_num_hotkeys') or {}
+    gwl_dir = paths(home)['gwl_dir']
+    restored = []
+    for fname, prev_val in prev_map.items():
+        path = gwl_dir / fname
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        entry = data.get('super-num-hotkeys')
+        if isinstance(entry, dict):
+            entry['value'] = prev_val
+            write_json_atomic(path, data, indent=4)
+            restored.append(fname)
+    return restored
 
 
 def gsettings_get(schema, key):
@@ -102,6 +176,17 @@ def link_force(src, dst):
     dst.symlink_to(src)
 
 
+def reload_gwl_applet():
+    """Ask running Cinnamon to reload grouped-window-list so hotkey changes take effect live."""
+    subprocess.run([
+        'dbus-send', '--session', '--type=method_call',
+        '--dest=org.Cinnamon', '/org/Cinnamon',
+        'org.Cinnamon.ReloadXlet',
+        'string:grouped-window-list@cinnamon.org',
+        'string:APPLET',
+    ], capture_output=True, check=False)
+
+
 def apply_shortcuts(save_dir=None, home=None, enable_live=True):
     p = paths(home)
     target_dir = Path(save_dir).expanduser().resolve() if save_dir else (
@@ -120,9 +205,15 @@ def apply_shortcuts(save_dir=None, home=None, enable_live=True):
         except (OSError, ValueError):
             cfg = {}
     cfg['save_dir'] = str(target_dir)
-    p['config'].write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
+    modified_gwl = disable_gwl_super_num_hotkeys(home=home, cfg=cfg)
+    write_json_atomic(p['config'], cfg, indent=2)
 
     if enable_live:
+        if modified_gwl:
+            # Reload grouped-window-list so launch-new-app-key-1..9 are unbound live.
+            reload_gwl_applet()
+            time.sleep(0.3)
+
         # Remove any old media-keys Super+Shift+3/4/5 bindings so custom bindings own them cleanly
         for key, accel in OLD_MEDIA_ACCELS.items():
             cur = parse_gsettings_list(gsettings_get(MEDIA_SCHEMA, key))
@@ -139,6 +230,11 @@ def apply_shortcuts(save_dir=None, home=None, enable_live=True):
             gsettings_set(schema_path, 'command', f'{p["snap"]} {flags}')
             gsettings_set(schema_path, 'binding', format_gsettings_list([accel]))
         merged = merge_list(cur_custom, custom_ids)
+        if merged == cur_custom:
+            # Re-assert custom-list so Cinnamon's keybindingManager re-grabs any
+            # shortcuts previously overwritten by grouped-window-list.
+            gsettings_set(KEYBIND_SCHEMA, 'custom-list', format_gsettings_list(strip_list(cur_custom, custom_ids)))
+            time.sleep(0.1)
         gsettings_set(KEYBIND_SCHEMA, 'custom-list', format_gsettings_list(merged))
 
     print(f'Configured silent Cmd+Shift+3/4/5 (+ Ctrl clipboard) -> {target_dir} + thumbnail toast')
@@ -150,6 +246,12 @@ def check_shortcuts(home=None):
     issues = []
     if not p['snap'].exists() or not p['toast'].exists():
         issues.append('snap/snap-toast symlinks missing')
+    gwl_conflicts = find_gwl_hotkey_conflicts(home=home)
+    if gwl_conflicts:
+        issues.append(
+            f'grouped-window-list super-num-hotkeys enabled ({", ".join(gwl_conflicts)}) — '
+            'collides with Cmd+Shift+3/4/5'
+        )
     cur_custom = parse_gsettings_list(gsettings_get(KEYBIND_SCHEMA, 'custom-list'))
     for cid, _name, _flags, accel in CUSTOM_SPECS:
         if cid not in cur_custom:
@@ -169,6 +271,13 @@ def check_shortcuts(home=None):
 
 def revert_shortcuts(home=None, enable_live=True):
     p = paths(home)
+    cfg = {}
+    if p['config'].exists():
+        try:
+            cfg = json.loads(p['config'].read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            cfg = {}
+
     if enable_live:
         custom_ids = [spec[0] for spec in CUSTOM_SPECS]
         cur_custom = parse_gsettings_list(gsettings_get(KEYBIND_SCHEMA, 'custom-list'))
@@ -183,6 +292,9 @@ def revert_shortcuts(home=None, enable_live=True):
                 gsettings_set(MEDIA_SCHEMA, key, format_gsettings_list(cleaned))
         gsettings_set(SHOT_SCHEMA, 'auto-save-directory', '')
 
+    restored_gwl = restore_gwl_super_num_hotkeys(home=home, cfg=cfg)
+    if enable_live and restored_gwl:
+        reload_gwl_applet()
     p['snap'].unlink(missing_ok=True)
     p['toast'].unlink(missing_ok=True)
     p['config'].unlink(missing_ok=True)

@@ -588,6 +588,130 @@ class FastMenuAndInputBoostTests(unittest.TestCase):
         self.assertIn('hwp_dynamic_boost', hwp_conf)
         self.assertIn('energy_performance_preference', hwp_conf)
 
+    def test_sleep_hook_guards_acpi_wakeups_lid_open_vs_closed(self):
+        hook = ROOT / 'config/systemd/system-sleep/macbook10-1-sleep'
+        sample_wakeup = '\n'.join([
+            'Device\tS-state\t  Status   Sysfs node',
+            'RP01\t  S3\t*enabled   pci:0000:00:1c.0',
+            'RP09\t  S3\t*enabled   pci:0000:00:1d.0',
+            'ARPT\t  S4\t*enabled   pci:0000:02:00.0',
+            'RP10\t  S3\t*enabled   pci:0000:00:1d.1',
+            'SPIT\t  S3\t*enabled   spi:spi-APP000D:00',
+            'XHC1\t  S3\t*enabled   pci:0000:00:14.0',
+            'LID0\t  S4\t*enabled   platform:PNP0C0D:00',
+        ]) + '\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            fake_d3cold = t / 'd3cold_allowed'
+            fake_d3cold.write_text('0\n', encoding='utf-8')
+            fake_modules = t / 'modules'
+            fake_modules.write_text('', encoding='utf-8')
+            fake_modprobe = t / 'modprobe'
+            fake_modprobe.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            fake_modprobe.chmod(0o755)
+            fake_wakeup = t / 'acpi_wakeup'
+            fake_lid = t / 'lid_state'
+            toggle_log = t / 'wakeup.log'
+            writer = t / 'wakeup_writer'
+            writer.write_text(
+                f'#!/usr/bin/env python3\n'
+                f'import re, sys\n'
+                f'dev, want = sys.argv[1], sys.argv[2]\n'
+                f'with open("{toggle_log}", "a") as lf: lf.write(f"{{dev}} {{want}}\\n")\n'
+                f'txt = open("{fake_wakeup}").read()\n'
+                f'old = "enabled" if want == "disabled" else "disabled"\n'
+                f'txt = re.sub(rf"^({{dev}}\\s+\\S+\\s+\\*){{old}}", rf"\\g<1>{{want}}", txt, flags=re.M)\n'
+                f'open("{fake_wakeup}", "w").write(txt)\n',
+                encoding='utf-8',
+            )
+            writer.chmod(0o755)
+
+            env = dict(os.environ)
+            env['MACBOOK10_1_NVME_D3COLD'] = str(fake_d3cold)
+            env['MACBOOK10_1_PROC_MODULES'] = str(fake_modules)
+            env['MACBOOK10_1_MODPROBE'] = str(fake_modprobe)
+            env['MACBOOK10_1_SLEEP_STATE_DIR'] = tmp
+            env['MACBOOK10_1_ACPI_WAKEUP'] = str(fake_wakeup)
+            env['MACBOOK10_1_ACPI_WAKEUP_WRITER'] = str(writer)
+            env['MACBOOK10_1_LID_STATE'] = str(fake_lid)
+
+            # Case 1: lid OPEN -> disables spurious devs AND temporarily disables LID0
+            fake_wakeup.write_text(sample_wakeup, encoding='utf-8')
+            fake_lid.write_text('state:      open\n', encoding='utf-8')
+            subprocess.run([str(hook), 'pre', 'suspend'], env=env, capture_output=True, text=True, check=True)
+            pre_txt = fake_wakeup.read_text(encoding='utf-8')
+            for dev in ('XHC1', 'ARPT', 'RP01', 'RP09', 'RP10', 'LID0'):
+                self.assertRegex(pre_txt, rf'(?m)^{dev}\s+.*\*disabled')
+            self.assertRegex(pre_txt, r'(?m)^SPIT\s+.*\*enabled')
+            self.assertTrue((t / 'macbook10-1-sleep-lid0').exists())
+
+            # Post resume -> re-enables LID0, keeps spurious devs disabled
+            subprocess.run([str(hook), 'post', 'suspend'], env=env, capture_output=True, text=True, check=True)
+            post_txt = fake_wakeup.read_text(encoding='utf-8')
+            self.assertRegex(post_txt, r'(?m)^LID0\s+.*\*enabled')
+            self.assertRegex(post_txt, r'(?m)^XHC1\s+.*\*disabled')
+            self.assertFalse((t / 'macbook10-1-sleep-lid0').exists())
+
+            # Case 2: lid CLOSED -> keeps LID0 enabled so opening the lid wakes
+            fake_wakeup.write_text(sample_wakeup, encoding='utf-8')
+            fake_lid.write_text('state:      closed\n', encoding='utf-8')
+            subprocess.run([str(hook), 'pre', 'suspend'], env=env, capture_output=True, text=True, check=True)
+            closed_txt = fake_wakeup.read_text(encoding='utf-8')
+            self.assertRegex(closed_txt, r'(?m)^LID0\s+.*\*enabled')
+            self.assertRegex(closed_txt, r'(?m)^XHC1\s+.*\*disabled')
+            self.assertFalse((t / 'macbook10-1-sleep-lid0').exists())
+
+            # Case 3: boot mode -> sets NVMe d3cold=0 and disables spurious wakeups without touching LID0/SPIT
+            fake_d3cold.write_text('1\n', encoding='utf-8')
+            fake_wakeup.write_text(sample_wakeup, encoding='utf-8')
+            subprocess.run([str(hook), 'boot'], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(fake_d3cold.read_text(encoding='utf-8').strip(), '0')
+            boot_txt = fake_wakeup.read_text(encoding='utf-8')
+            for dev in ('XHC1', 'ARPT', 'RP01', 'RP09', 'RP10'):
+                self.assertRegex(boot_txt, rf'(?m)^{dev}\s+.*\*disabled')
+            self.assertRegex(boot_txt, r'(?m)^SPIT\s+.*\*enabled')
+            self.assertRegex(boot_txt, r'(?m)^LID0\s+.*\*enabled')
+
+        svc_txt = (ROOT / 'config/systemd/macbook10-1-nvme-sleep.service').read_text(encoding='utf-8')
+        self.assertIn('ExecStart=/usr/lib/systemd/system-sleep/macbook10-1-sleep boot', svc_txt)
+        self.assertNotIn('$', svc_txt)
+        self.assertNotIn('%', svc_txt)
+
+    def test_screenshot_keys_disables_and_restores_gwl_super_num_hotkeys(self):
+        import json
+
+        mod = load_script('screenshot_keys_gwl_mod', ROOT / 'bin/screenshot-keys')
+        with tempfile.TemporaryDirectory() as tmp:
+            gwl_dir = Path(tmp) / mod.GWL_SPICE_REL
+            gwl_dir.mkdir(parents=True)
+            gwl_json = gwl_dir / '2.json'
+            gwl_json.write_text(json.dumps({
+                'super-num-hotkeys': {'type': 'checkbox', 'default': True, 'value': True},
+                'show-apps-order-hotkey': {'type': 'keybinding', 'value': '<Super>grave'},
+            }, indent=4), encoding='utf-8')
+
+            self.assertEqual(mod.find_gwl_hotkey_conflicts(home=tmp), ['2.json'])
+            mod.apply_shortcuts(home=tmp, enable_live=False)
+            self.assertEqual(mod.find_gwl_hotkey_conflicts(home=tmp), [])
+            updated = json.loads(gwl_json.read_text(encoding='utf-8'))
+            self.assertFalse(updated['super-num-hotkeys']['value'])
+
+            # Idempotent re-apply must keep the original saved value (True) for --revert
+            mod.apply_shortcuts(home=tmp, enable_live=False)
+            cfg = json.loads(mod.paths(tmp)['config'].read_text(encoding='utf-8'))
+            self.assertEqual(cfg['prev_gwl_super_num_hotkeys'], {'2.json': True})
+
+            # Revert restores super-num-hotkeys back to True
+            mod.revert_shortcuts(home=tmp, enable_live=False)
+            restored = json.loads(gwl_json.read_text(encoding='utf-8'))
+            self.assertTrue(restored['super-num-hotkeys']['value'])
+
+    def test_service_trim_covers_casper_and_user_mintreport_polling(self):
+        txt = (ROOT / 'bin/service-trim').read_text(encoding='utf-8')
+        self.assertIn('casper-md5check.service', txt)
+        self.assertIn('com.linuxmint.report automonitor', txt)
+        self.assertIn('--user', txt)
+
 
 if __name__ == '__main__':
     unittest.main()
