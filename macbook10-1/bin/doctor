@@ -100,8 +100,11 @@ def collect_checks():
 
     # --- Audio ---
     rc, mod_path, _ = run_cmd(['modinfo', '-n', 'snd_hda_codec_cs420x'])
+    dkms_pcm = read_text('/usr/src/macbook12-audio-driver-0.1/patch_cirrus/patch_cirrus_a1534_pcm.h')
+    has_s3_fix = 'cs_4208_snapshot_restore' in dkms_pcm
     if rc == 0 and '/updates/' in mod_path:
-        add('Audio', 'CS4208 DKMS driver', PASS, mod_path)
+        add('Audio', 'CS4208 DKMS driver', PASS if has_s3_fix else WARN,
+            f'{mod_path} · s3-resume={"yes" if has_s3_fix else "no (re-run audio-install)"}')
     else:
         add('Audio', 'CS4208 DKMS driver', FAIL,
             f'stock in-tree module ({mod_path or "unknown"}) — speakers silent')

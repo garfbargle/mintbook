@@ -448,6 +448,22 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
         self.assertTrue(root.tag.endswith('svg'))
         self.assertEqual(root.attrib.get('viewBox'), '0 0 64 64')
 
+    def test_audio_s3_snapshot_patch_and_installer(self):
+        patch_path = ROOT / 'config/audio/cs4208-s3-snapshot-resume.patch'
+        self.assertTrue(patch_path.exists())
+        text = patch_path.read_text(encoding='utf-8')
+        for token in (
+            'a/patch_cirrus/cs420x.c',
+            'a/patch_cirrus/patch_cirrus_a1534_pcm.h',
+            'cs_4208_snapshot_take',
+            'cs_4208_snapshot_restore',
+            'AC_VERB_SET_CVT_CHAN_COUNT',
+            'A1534_PIN1D_FIRMWARE',
+        ):
+            self.assertIn(token, text)
+        installer = (ROOT / 'bin/audio-install').read_text(encoding='utf-8')
+        self.assertIn('cs4208-s3-snapshot-resume.patch', installer)
+
 
 if __name__ == '__main__':
     unittest.main()
