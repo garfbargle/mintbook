@@ -1,0 +1,367 @@
+#!/usr/bin/env python3
+"""Repair USB-C/DP-to-HDMI EDIDs with ext_flag=0 hiding a real CEA-861 audio block.
+
+Some USB-C DP-Alt-Mode HDMI bridges (such as Anker CS52xx hubs) expose a
+128-byte EDID block 0 with byte 126 (extension count) set to 0, even though
+bytes 128..255 on the raw DDC I2C bus actually contain a valid CEA-861 Rev 3
+extension block declaring HDMI audio (Basic Audio / LPCM / VSDB).
+
+Because ext_flag is 0, Linux drm_edid stops reading at 128 bytes, i915 leaves
+eld_valid=0, and PipeWire hides the HDMI output from desktop Sound settings.
+
+This helper:
+  - Scans external DP-* DRM connectors (never internal eDP-*).
+  - If a connected DP-* has a 128-byte EDID with ext_flag=0, reads 256 bytes
+    from its DDC I2C bus (0x50). If bytes 128..255 contain a real CEA-861
+    audio block, writes the repaired 256-byte EDID (ext_flag=1 + fixed
+    checksum) to debugfs edid_override and re-probes the connector.
+  - On disconnect, resets edid_override for any connector we overrode so
+    subsequent monitors/TVs are unaffected.
+
+Usage:
+  sudo macbook10-1/bin/hdmi-edid-fix              # scan & repair connected DP-*
+  sudo macbook10-1/bin/hdmi-edid-fix --reset      # clear active overrides
+  macbook10-1/bin/hdmi-edid-fix --check           # read-only status
+  sudo macbook10-1/bin/hdmi-edid-fix --install    # install helper + udev + systemd
+  sudo macbook10-1/bin/hdmi-edid-fix --uninstall  # remove installed files
+"""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import os
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+I2C_SLAVE = 0x0703
+EDID_HEADER = b"\x00\xff\xff\xff\xff\xff\xff\x00"
+DRM_SYSFS = pathlib.Path("/sys/class/drm")
+DRM_DEBUGFS = pathlib.Path("/sys/kernel/debug/dri")
+STATE_DIR = pathlib.Path("/run/macbook10-1-hdmi-edid")
+
+INSTALLED_BIN = pathlib.Path("/usr/local/sbin/macbook10-1-hdmi-edid-fix")
+INSTALLED_SVC = pathlib.Path("/etc/systemd/system/macbook10-1-hdmi-edid.service")
+INSTALLED_UDEV = pathlib.Path("/etc/udev/rules.d/90-macbook10-1-hdmi-edid.rules")
+
+EXT_DP_RE = re.compile(r"^card\d+-(DP-\d+)$")
+
+
+def _cea_block_has_audio(block1: bytes) -> bool:
+    """Return True if a 128-byte block looks like a CEA-861 block with audio."""
+    if len(block1) != 128 or block1[0] != 0x02:
+        return False
+    rev = block1[1]
+    dtd_offset = block1[2]
+    flags = block1[3]
+    if rev < 1 or rev > 3 or dtd_offset < 4 or dtd_offset > 127:
+        return False
+    if flags & 0x40:
+        return True
+    # Also inspect Data Block Collection for an Audio Data Block (tag == 1)
+    idx = 4
+    while idx < dtd_offset:
+        hdr = block1[idx]
+        tag = (hdr >> 5) & 0x7
+        length = hdr & 0x1F
+        if idx + 1 + length > dtd_offset:
+            return False
+        if tag == 1 and length >= 3:
+            return True
+        idx += 1 + length
+    return False
+
+
+def repair_edid_hidden_cea(raw256: bytes) -> bytes | None:
+    """Return a repaired 256-byte EDID if block 0 hides a real CEA-861 audio block.
+
+    Returns None when:
+      - raw256 is shorter than 256 bytes
+      - block 0 does not have a valid EDID header or valid checksum
+      - block 0 already declares >= 1 extension blocks (nothing to fix)
+      - block 1 is identical to block 0 (EEPROM wrap-around) or is not a
+        CEA-861 block advertising audio
+    """
+    if len(raw256) < 256:
+        return None
+    b0 = raw256[:128]
+    b1 = raw256[128:256]
+
+    if b0[:8] != EDID_HEADER:
+        return None
+    if sum(b0) % 256 != 0:
+        return None
+    if b0[126] != 0:
+        return None
+    if b1 == b0:
+        return None
+    if not _cea_block_has_audio(b1):
+        return None
+
+    fixed_b0 = bytearray(b0)
+    fixed_b0[126] = 1
+    fixed_b0[127] = (-sum(fixed_b0[:127])) & 0xFF
+
+    fixed_b1 = bytearray(b1)
+    if sum(fixed_b1) % 256 != 0:
+        fixed_b1[127] = (-sum(fixed_b1[:127])) & 0xFF
+
+    return bytes(fixed_b0 + fixed_b1)
+
+
+def read_ddc_edid(i2c_dev: pathlib.Path, retries: int = 3) -> bytes | None:
+    """Read 256 bytes from EDID EEPROM at I2C address 0x50."""
+    for attempt in range(retries):
+        try:
+            fd = os.open(str(i2c_dev), os.O_RDWR)
+            try:
+                fcntl.ioctl(fd, I2C_SLAVE, 0x50)
+                os.write(fd, b"\x00")
+                data = os.read(fd, 256)
+                if len(data) == 256:
+                    return data
+            finally:
+                os.close(fd)
+        except OSError:
+            if attempt + 1 < retries:
+                time.sleep(0.15)
+    return None
+
+
+def find_debugfs_override(connector_name: str) -> pathlib.Path | None:
+    if not DRM_DEBUGFS.is_dir():
+        return None
+    for card_dir in sorted(DRM_DEBUGFS.iterdir()):
+        candidate = card_dir / connector_name / "edid_override"
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def any_hdmi_eld_valid() -> bool:
+    for eld_path in pathlib.Path("/proc/asound").glob("card*/eld*"):
+        try:
+            txt = eld_path.read_text(errors="replace")
+        except OSError:
+            continue
+        if "monitor_present\t\t1" in txt and "eld_valid\t\t1" in txt:
+            return True
+    return False
+
+
+def trigger_connector_reprobe(conn_dir: pathlib.Path) -> None:
+    """Re-probe DRM connector so i915 ingests edid_override and enables HDMI ELD."""
+    status_file = conn_dir / "status"
+    try:
+        status_file.write_text("detect\n")
+    except OSError:
+        return
+
+    for _ in range(8):
+        if any_hdmi_eld_valid():
+            return
+        time.sleep(0.15)
+
+    # If the pipe was already active before override, i915 may skip re-enabling
+    # audio until a modeset occurs. Cycle off -> detect once to force audio init.
+    try:
+        status_file.write_text("off\n")
+        time.sleep(0.25)
+        status_file.write_text("detect\n")
+    except OSError:
+        pass
+
+
+def iter_external_dp_connectors() -> list[tuple[str, pathlib.Path]]:
+    found: list[tuple[str, pathlib.Path]] = []
+    if not DRM_SYSFS.is_dir():
+        return found
+    for entry in sorted(DRM_SYSFS.iterdir()):
+        m = EXT_DP_RE.match(entry.name)
+        if m:
+            found.append((m.group(1), entry))
+    return found
+
+
+def reset_override_file(override_path: pathlib.Path) -> None:
+    """Reset DRM debugfs edid_override (drm_debugfs expects exact 5-byte 'reset')."""
+    override_path.write_bytes(b"reset")
+
+
+def apply_all(verbose: bool = True) -> int:
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    changed = 0
+
+    for name, conn_dir in iter_external_dp_connectors():
+        status = (conn_dir / "status").read_text(errors="replace").strip() if (conn_dir / "status").exists() else ""
+        marker = STATE_DIR / name
+        override_path = find_debugfs_override(name)
+
+        if status != "connected":
+            if marker.exists() and override_path is not None:
+                try:
+                    reset_override_file(override_path)
+                    marker.unlink(missing_ok=True)
+                    if verbose:
+                        print(f"{name}: disconnected -> reset edid_override")
+                except OSError as exc:
+                    print(f"{name}: failed to reset edid_override: {exc}", file=sys.stderr)
+            continue
+
+        try:
+            sysfs_edid = (conn_dir / "edid").read_bytes()
+        except OSError:
+            continue
+
+        # Already has extension block(s) -> nothing to repair
+        if len(sysfs_edid) >= 256 and sysfs_edid[126] >= 1:
+            continue
+
+        if len(sysfs_edid) != 128 or sysfs_edid[126] != 0:
+            continue
+
+        ddc_link = conn_dir / "ddc"
+        if not ddc_link.exists():
+            continue
+        i2c_name = ddc_link.resolve().name
+        i2c_dev = pathlib.Path("/dev") / i2c_name
+        if not i2c_dev.exists():
+            continue
+
+        raw256 = read_ddc_edid(i2c_dev)
+        if raw256 is None:
+            continue
+
+        repaired = repair_edid_hidden_cea(raw256)
+        if repaired is None:
+            continue
+
+        if override_path is None:
+            print(f"{name}: debugfs edid_override not found", file=sys.stderr)
+            continue
+
+        try:
+            override_path.write_bytes(repaired)
+            marker.write_text("active\n")
+            trigger_connector_reprobe(conn_dir)
+            changed += 1
+            if verbose:
+                print(f"{name}: repaired hidden CEA-861 audio block via {i2c_dev} -> {override_path}")
+        except OSError as exc:
+            print(f"{name}: failed to write edid_override: {exc}", file=sys.stderr)
+
+    if verbose and changed == 0:
+        print("No DP-* connectors needed EDID audio repair.")
+    return 0
+
+
+def reset_all() -> int:
+    for name, conn_dir in iter_external_dp_connectors():
+        override_path = find_debugfs_override(name)
+        marker = STATE_DIR / name
+        if override_path is not None:
+            try:
+                reset_override_file(override_path)
+            except OSError as exc:
+                print(f"{name}: failed to reset edid_override: {exc}", file=sys.stderr)
+                continue
+            marker.unlink(missing_ok=True)
+            try:
+                (conn_dir / "status").write_text("detect\n")
+            except OSError:
+                pass
+            print(f"{name}: reset edid_override")
+    return 0
+
+
+def check_status() -> int:
+    svc_rc = subprocess.run(
+        ["systemctl", "is-enabled", "macbook10-1-hdmi-edid.service"],
+        capture_output=True, text=True, check=False,
+    ).stdout.strip()
+    print(f"Helper binary : {'installed' if INSTALLED_BIN.exists() else 'not installed'} ({INSTALLED_BIN})")
+    print(f"Systemd unit  : {svc_rc or 'not installed'} ({INSTALLED_SVC})")
+    print(f"Udev rule     : {'installed' if INSTALLED_UDEV.exists() else 'not installed'} ({INSTALLED_UDEV})")
+    for name, conn_dir in iter_external_dp_connectors():
+        st = (conn_dir / "status").read_text(errors="replace").strip() if (conn_dir / "status").exists() else "?"
+        edid_len = len((conn_dir / "edid").read_bytes()) if (conn_dir / "edid").exists() else 0
+        marker = "override-active" if (STATE_DIR / name).exists() else "native"
+        print(f"Connector {name}: status={st}, edid_bytes={edid_len} ({marker})")
+    print(f"HDMI ELD valid: {'yes' if any_hdmi_eld_valid() else 'no'}")
+    return 0
+
+
+def do_install() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: --install must be run as root (sudo or pkexec).", file=sys.stderr)
+        return 1
+    script_path = pathlib.Path(__file__).resolve()
+    root_dir = script_path.parent.parent
+    svc_src = root_dir / "config/systemd/macbook10-1-hdmi-edid.service"
+    udev_src = root_dir / "config/udev/90-macbook10-1-hdmi-edid.rules"
+
+    INSTALLED_BIN.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(script_path, INSTALLED_BIN)
+    INSTALLED_BIN.chmod(0o755)
+    print(f"==> Installed helper -> {INSTALLED_BIN}")
+
+    shutil.copy2(svc_src, INSTALLED_SVC)
+    INSTALLED_SVC.chmod(0o644)
+    print(f"==> Installed systemd unit -> {INSTALLED_SVC}")
+
+    INSTALLED_UDEV.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(udev_src, INSTALLED_UDEV)
+    INSTALLED_UDEV.chmod(0o644)
+    print(f"==> Installed udev rule -> {INSTALLED_UDEV}")
+
+    subprocess.run(["systemctl", "daemon-reload"], check=True)
+    subprocess.run(["systemctl", "enable", "macbook10-1-hdmi-edid.service"], check=True)
+    subprocess.run(["udevadm", "control", "--reload-rules"], check=True)
+
+    print("==> Running initial HDMI EDID check/repair")
+    apply_all(verbose=True)
+    print("Done. USB-C HDMI EDID audio repair is active on boot and hotplug.")
+    return 0
+
+
+def do_uninstall() -> int:
+    if os.geteuid() != 0:
+        print("ERROR: --uninstall must be run as root (sudo or pkexec).", file=sys.stderr)
+        return 1
+    reset_all()
+    subprocess.run(["systemctl", "disable", "--now", "macbook10-1-hdmi-edid.service"], check=False)
+    for path in (INSTALLED_BIN, INSTALLED_SVC, INSTALLED_UDEV):
+        path.unlink(missing_ok=True)
+    subprocess.run(["systemctl", "daemon-reload"], check=False)
+    subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
+    print("Removed HDMI EDID audio repair helper, systemd unit, and udev rule.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--apply", action="store_true", help="Scan DP-* connectors and repair hidden CEA-861 EDIDs")
+    group.add_argument("--reset", action="store_true", help="Reset any active edid_override entries")
+    group.add_argument("--check", action="store_true", help="Print installation and HDMI ELD status")
+    group.add_argument("--install", action="store_true", help="Install helper, systemd service, and udev rule")
+    group.add_argument("--uninstall", action="store_true", help="Remove installed files and reset overrides")
+    args = parser.parse_args()
+
+    if args.install:
+        return do_install()
+    if args.uninstall:
+        return do_uninstall()
+    if args.reset:
+        return reset_all()
+    if args.check:
+        return check_status()
+    return apply_all(verbose=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

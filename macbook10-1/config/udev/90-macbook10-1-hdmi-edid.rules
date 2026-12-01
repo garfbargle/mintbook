@@ -1,0 +1,4 @@
+# Repair USB-C/DP-to-HDMI bridges (e.g. Anker CS52xx) whose EDID block 0
+# declares ext_flag=0 even though a valid CEA-861 audio block exists in
+# DDC bytes 128..255. Runs asynchronously via systemd to avoid blocking udev.
+ACTION=="change", SUBSYSTEM=="drm", ENV{HOTPLUG}=="1", RUN+="/usr/bin/systemctl start --no-block macbook10-1-hdmi-edid.service"

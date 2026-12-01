@@ -5,6 +5,7 @@ No sudo required. Checks palm rejection, NVMe D3cold sleep fix, CS4208 audio,
 Bluetooth, JIS->US keyboard mapping, Cinnamon CPU applet, zram, HiDPI, and
 battery/thermals.
 """
+import glob
 import json
 import os
 import re
@@ -122,6 +123,19 @@ def collect_checks():
     boost_str = f' · boost {boost_m.group(1)}' if boost_m else ''
     add('Audio', 'Internal microphone', PASS if mic_ok else WARN,
         f'CS4208 stereo active{boost_str}' if mic_ok else 'default source not CS4208 internal mic')
+
+    hdmi_bin = os.path.exists('/usr/local/sbin/macbook10-1-hdmi-edid-fix')
+    hdmi_udev = os.path.exists('/etc/udev/rules.d/90-macbook10-1-hdmi-edid.rules')
+    _, hdmi_svc, _ = run_cmd(['systemctl', 'is-enabled', 'macbook10-1-hdmi-edid.service'])
+    hdmi_ok = hdmi_bin and hdmi_udev and hdmi_svc == 'enabled'
+    eld_valid = any(
+        'monitor_present\t\t1' in read_text(p) and 'eld_valid\t\t1' in read_text(p)
+        for p in glob.glob('/proc/asound/card*/eld*')
+    )
+    eld_note = ' · HDMI ELD active' if eld_valid else ''
+    add('Audio', 'HDMI EDID audio repair', PASS if hdmi_ok else WARN,
+        f'udev + boot service enabled{eld_note}' if hdmi_ok
+        else 'not installed (run sudo macbook10-1/bin/hdmi-edid-fix --install)')
 
     # --- Camera ---
     fw_bin = os.path.exists('/lib/firmware/facetimehd/firmware.bin')

@@ -1,0 +1,10 @@
+[Unit]
+Description=MacBook10,1 USB-C HDMI EDID audio extension repair
+After=local-fs.target systemd-udev-settle.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/macbook10-1-hdmi-edid-fix
+
+[Install]
+WantedBy=multi-user.target
