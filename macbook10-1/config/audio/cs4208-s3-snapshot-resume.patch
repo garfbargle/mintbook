@@ -1,0 +1,206 @@
+--- a/patch_cirrus/cs420x.c
++++ b/patch_cirrus/cs420x.c
+@@ -44,6 +44,19 @@
+ 	// till sometime after the first play
+ 	struct timespec64 first_play_time;
+ 	int playing;
++
++	/* A1534 firmware codec snapshot (captured at probe, restored after S3) */
++	struct {
++		unsigned int valid:1;
++		unsigned int coef[128];
++		unsigned int pincfg[19]; /* pins 0x10..0x22 */
++		unsigned int digi;
++		unsigned int cvt_chan_count;
++		unsigned int proc_state;
++		unsigned int unsol;
++		unsigned int vp0;
++		unsigned int vp1;
++	} a1534_snap;
+ };
+ 
+ /* available models with CS420x */
+@@ -732,6 +745,7 @@
+ 	spec->gen.out_vol_mask = 1ULL << 0x10;
+ 
+ 	//mb9-specific
++	cs_4208_snapshot_take(codec);
+ 	err = setup_a1534(codec);
+ 	err = play_a1534(codec);
+ 	hda_codec_to_driver(codec)->ops = &cs_4208_codec_ops;
+--- a/patch_cirrus/patch_cirrus_a1534_pcm.h
++++ b/patch_cirrus/patch_cirrus_a1534_pcm.h
+@@ -93,9 +93,14 @@
+ 			hinfo->nid = 0x02; // headphone converter (DAC) -> HP pin 0x10
+ 			err = headphones_a1534(codec);
+ 		} else { // output to speakers
++			struct cs_spec *spec = codec->spec;
+ 			codec_dbg(codec, "cs_4208_playback_pcm_open playing to speakers");
+ 			hinfo->nid = 0x04; // speaker converter (DAC) -> speaker pin 0x1d
+ 			err = play_a1534(codec);
++			if (spec && spec->a1534_snap.valid)
++				snd_hda_codec_write(codec, 0x0a, 0,
++						    AC_VERB_SET_CVT_CHAN_COUNT,
++						    spec->a1534_snap.cvt_chan_count & 0xff);
+ 		}
+ 	
+ 	//call_pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_OPEN);
+@@ -364,7 +369,12 @@
+ 		snd_hda_codec_write(codec, 0x1d, 0,
+ 				    AC_VERB_SET_PIN_WIDGET_CONTROL, 0x00);
+ 	} else {				/* back to speakers */
++		struct cs_spec *spec = codec->spec;
+ 		play_a1534(codec);
++		if (spec && spec->a1534_snap.valid)
++			snd_hda_codec_write(codec, 0x0a, 0,
++					    AC_VERB_SET_CVT_CHAN_COUNT,
++					    spec->a1534_snap.cvt_chan_count & 0xff);
+ 		if (cs4208_cur_stream_tag) {
+ 			p = get_hda_cvt_setup_4208(codec, 0x04);
+ 			p->stream_tag = 0; p->channel_id = 0; p->format_id = 0;
+@@ -401,24 +411,123 @@
+ 	kfree(codec->spec);
+ }
+ 
++#define A1534_SNAP_NCOEF	128
++#define A1534_SNAP_PIN_FIRST	0x10
++#define A1534_SNAP_NPIN		19
++#define A1534_PIN1D_FIRMWARE	0x90100110U
++
++static void cs_4208_snapshot_take(struct hda_codec *codec)
++{
++	struct cs_spec *spec = codec->spec;
++	unsigned int i, pin1d;
++
++	for (i = 0; i < A1534_SNAP_NCOEF; i++)
++		spec->a1534_snap.coef[i] = cs_vendor_coef_get(codec, i);
++	for (i = 0; i < A1534_SNAP_NPIN; i++)
++		spec->a1534_snap.pincfg[i] = snd_hda_codec_read(codec,
++				A1534_SNAP_PIN_FIRST + i, 0,
++				AC_VERB_GET_CONFIG_DEFAULT, 0);
++
++	spec->a1534_snap.digi = snd_hda_codec_read(codec, 0x0a, 0,
++				AC_VERB_GET_DIGI_CONVERT_1, 0);
++	spec->a1534_snap.cvt_chan_count = snd_hda_codec_read(codec, 0x0a, 0,
++				AC_VERB_GET_CVT_CHAN_COUNT, 0);
++	spec->a1534_snap.proc_state = snd_hda_codec_read(codec,
++				CS4208_VENDOR_NID, 0,
++				AC_VERB_GET_PROC_STATE, 0);
++	spec->a1534_snap.unsol = snd_hda_codec_read(codec,
++				CS4208_VENDOR_NID, 0, 0xf08, 0);
++	spec->a1534_snap.vp0 = snd_hda_codec_read(codec,
++				CS4208_VENDOR_NID, 0, 0xff0, 0);
++	spec->a1534_snap.vp1 = snd_hda_codec_read(codec,
++				CS4208_VENDOR_NID, 0, 0xff1, 0);
++
++	pin1d = spec->a1534_snap.pincfg[0x1d - A1534_SNAP_PIN_FIRST];
++	spec->a1534_snap.valid = (pin1d == A1534_PIN1D_FIRMWARE);
++	codec_info(codec,
++		   "CS4208 A1534: firmware snapshot %s (pin 0x1d=%08x, digi=0x%x, 0x0a chan_count=%u)\n",
++		   spec->a1534_snap.valid ? "captured" : "skipped",
++		   pin1d, spec->a1534_snap.digi,
++		   (spec->a1534_snap.cvt_chan_count & 0xff) + 1);
++}
++
++static void cs_4208_snapshot_restore(struct hda_codec *codec)
++{
++	struct cs_spec *spec = codec->spec;
++	unsigned int i, cfg;
++
++	if (!spec->a1534_snap.valid)
++		return;
++
++	/* Write the firmware-initialized codec state back unconditionally.
++	 * S3 deep sleep resets widget 0x24 coefficients, pin defaults (0x1d
++	 * 0x90100110 -> 0x901600f0), and converter 0x0a channel count (4 -> 1),
++	 * none of which snd_hda_regmap_sync() or setup_a1534() restore. */
++	snd_hda_codec_write(codec, CS4208_VENDOR_NID, 0,
++			    AC_VERB_SET_PROC_STATE, 1);
++	for (i = 0; i < A1534_SNAP_NCOEF; i++)
++		cs_vendor_coef_set(codec, i, spec->a1534_snap.coef[i]);
++
++	for (i = 0; i < A1534_SNAP_NPIN; i++) {
++		hda_nid_t nid = A1534_SNAP_PIN_FIRST + i;
++		cfg = spec->a1534_snap.pincfg[i];
++		snd_hda_codec_write(codec, nid, 0,
++				    AC_VERB_SET_CONFIG_DEFAULT_BYTES_0, cfg & 0xff);
++		snd_hda_codec_write(codec, nid, 0,
++				    AC_VERB_SET_CONFIG_DEFAULT_BYTES_1, (cfg >> 8) & 0xff);
++		snd_hda_codec_write(codec, nid, 0,
++				    AC_VERB_SET_CONFIG_DEFAULT_BYTES_2, (cfg >> 16) & 0xff);
++		snd_hda_codec_write(codec, nid, 0,
++				    AC_VERB_SET_CONFIG_DEFAULT_BYTES_3, (cfg >> 24) & 0xff);
++	}
++
++	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_DIGI_CONVERT_1,
++			    spec->a1534_snap.digi & 0xff);
++	snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_CVT_CHAN_COUNT,
++			    spec->a1534_snap.cvt_chan_count & 0xff);
++	snd_hda_codec_write(codec, CS4208_VENDOR_NID, 0, 0x708,
++			    spec->a1534_snap.unsol & 0xff);
++	snd_hda_codec_write(codec, CS4208_VENDOR_NID, 0, 0x7f0,
++			    spec->a1534_snap.vp0 & 0xff);
++	snd_hda_codec_write(codec, CS4208_VENDOR_NID, 0, 0x7f1,
++			    spec->a1534_snap.vp1 & 0xff);
++
++	codec_info(codec,
++		   "CS4208 A1534: restored %d coefs, %d pin configs, digi=0x%x, 0x0a chan_count=%u\n",
++		   A1534_SNAP_NCOEF, A1534_SNAP_NPIN, spec->a1534_snap.digi,
++		   (spec->a1534_snap.cvt_chan_count & 0xff) + 1);
++}
++
+ static int cs_4208_resume(struct hda_codec *codec)
+ {
++	struct cs_spec *spec = codec->spec;
++	unsigned int pin1d;
++	bool deep_reset;
+ 	int err;
+ 
+-	/* The A1534 speaker amplifiers behind vendor widget 0x24 lose their
+-	 * configuration across a system sleep.  With no .resume callback the
+-	 * core only re-runs init + regmap sync, which restores the codec but
+-	 * not the amps, leaving the speakers silent until the next module
+-	 * probe (i.e. reboot).  Replay the probe-time amp bring-up first,
+-	 * mirroring the boot order of cs4208_probe().
+-	 *
+-	 * Runtime resume from power_save idle does not drop amp power, so
+-	 * skip the ~1000-verb replay there: power_state is PMSG_ON during a
+-	 * plain runtime resume and PMSG_RESUME/RESTORE after S3/S4 (also for
+-	 * a deferred first wake after sleep, via hda_codec_pm_complete()). */
+-	if (codec->core.dev.power.power_state.event != PM_EVENT_ON) {
++	/* Detect a codec power-rail reset directly via pin 0x1d's config
++	 * default (0x90100110 when intact vs 0x901600f0 after S3).  Gating
++	 * solely on power_state.event != PM_EVENT_ON can miss deferred wakes
++	 * when the codec was already runtime-suspended before S3. */
++	pin1d = snd_hda_codec_read(codec, 0x1d, 0, AC_VERB_GET_CONFIG_DEFAULT, 0);
++	deep_reset = (pin1d != A1534_PIN1D_FIRMWARE);
++
++	if (deep_reset && spec->a1534_snap.valid) {
++		cs_4208_snapshot_restore(codec);
++		pin1d = snd_hda_codec_read(codec, 0x1d, 0,
++					   AC_VERB_GET_CONFIG_DEFAULT, 0);
++		codec_info(codec,
++			   "CS4208 A1534: pin 0x1d after restore: %08x (want %08x)\n",
++			   pin1d, A1534_PIN1D_FIRMWARE);
++	}
++
++	if (deep_reset || codec->core.dev.power.power_state.event != PM_EVENT_ON) {
+ 		setup_a1534(codec);
+ 		play_a1534(codec);
++		if (spec->a1534_snap.valid)
++			snd_hda_codec_write(codec, 0x0a, 0,
++					    AC_VERB_SET_CVT_CHAN_COUNT,
++					    spec->a1534_snap.cvt_chan_count & 0xff);
+ 	}
+ 
+ 	err = cs_4208_init_explicit(codec);
+@@ -426,6 +535,9 @@
+ 		return err;
+ 
+ 	snd_hda_regmap_sync(codec);
++	if (spec->a1534_snap.valid)
++		snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_CVT_CHAN_COUNT,
++				    spec->a1534_snap.cvt_chan_count & 0xff);
+ 	return 0;
+ }
+ 
