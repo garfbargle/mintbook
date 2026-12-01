@@ -87,16 +87,17 @@ do_install() {
   install -d -m 755 /etc/libinput
   install -m 644 "$QUIRK_SRC" "$QUIRK_DST"
 
-  echo "==> Installing NVMe D3cold sleep service -> $NVME_SVC_DST"
+  echo "==> Installing NVMe D3cold & ACPI wakeup service -> $NVME_SVC_DST"
   install -m 644 "$NVME_SVC_SRC" "$NVME_SVC_DST"
   systemctl daemon-reload
-  systemctl enable --now macbook10-1-nvme-sleep.service
+  systemctl enable macbook10-1-nvme-sleep.service
+  systemctl restart macbook10-1-nvme-sleep.service
   if [ -w "$NVME_SYSFS" ]; then
     echo 0 > "$NVME_SYSFS"
     echo "    $NVME_SYSFS = $(cat "$NVME_SYSFS")"
   fi
 
-  echo "==> Installing systemd-sleep NVMe + Wi-Fi recovery hook -> $SLEEP_HOOK_DST"
+  echo "==> Installing systemd-sleep NVMe + Wi-Fi + ACPI wakeup hook -> $SLEEP_HOOK_DST"
   install -d -m 755 /usr/lib/systemd/system-sleep
   install -m 755 "$SLEEP_HOOK_SRC" "$SLEEP_HOOK_DST"
 

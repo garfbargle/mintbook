@@ -9,6 +9,13 @@
 # 3. If the FaceTime HD camera driver (facetimehd) is loaded, unload it before
 #    S3/hibernate and reload it on resume so camera DMA/firmware state never
 #    interferes with sleep or wakes up wedged.
+# 4. Prevent S3 instant-wake loops on MacBook10,1:
+#    - Disable non-input PCIe/USB ACPI wakeup triggers (XHC1, ARPT, RP01, RP09,
+#      RP10) while keeping SPIT (built-in SPI keyboard/trackpad) enabled.
+#    - When suspending with the lid OPEN (e.g. idle timeout or Sleep menu),
+#      Apple's LID0 ACPI device (GPE 0x6F) immediately wakes S3 within ~4s.
+#      Temporarily disable LID0 for open-lid sleeps and re-enable it on resume;
+#      lid-closed sleeps leave LID0 enabled so opening the lid still wakes.
 #
 # Installed to /usr/lib/systemd/system-sleep/macbook10-1-sleep.
 # Undo: delete /usr/lib/systemd/system-sleep/macbook10-1-sleep.
@@ -17,11 +24,61 @@ NVME_D3COLD=${MACBOOK10_1_NVME_D3COLD:-/sys/bus/pci/devices/0000:01:00.0/d3cold_
 PROC_MODULES=${MACBOOK10_1_PROC_MODULES:-/proc/modules}
 MODPROBE=${MACBOOK10_1_MODPROBE:-modprobe}
 STATE_DIR=${MACBOOK10_1_SLEEP_STATE_DIR:-/run}
+ACPI_WAKEUP=${MACBOOK10_1_ACPI_WAKEUP:-/proc/acpi/wakeup}
+ACPI_WAKEUP_WRITER=${MACBOOK10_1_ACPI_WAKEUP_WRITER:-}
+LID_STATE=${MACBOOK10_1_LID_STATE:-/proc/acpi/button/lid/LID0/state}
 FTHD_MARKER="$STATE_DIR/macbook10-1-sleep-facetimehd"
+LID0_MARKER="$STATE_DIR/macbook10-1-sleep-lid0"
+SPURIOUS_WAKEUP_DEVS="XHC1 ARPT RP01 RP09 RP10"
 
 disable_nvme_d3cold() {
   if [ -w "$NVME_D3COLD" ]; then
     echo 0 > "$NVME_D3COLD"
+  fi
+}
+
+acpi_wakeup_is() {
+  [ -r "$ACPI_WAKEUP" ] && grep -qE "^$1[[:space:]].*\*$2([[:space:]]|$)" "$ACPI_WAKEUP"
+}
+
+set_acpi_wakeup() {
+  dev=$1
+  want=$2
+  case "$want" in
+    disabled) cur=enabled ;;
+    enabled)  cur=disabled ;;
+    *) return 0 ;;
+  esac
+  if acpi_wakeup_is "$dev" "$cur"; then
+    if [ -n "$ACPI_WAKEUP_WRITER" ]; then
+      "$ACPI_WAKEUP_WRITER" "$dev" "$want"
+    elif [ -w "$ACPI_WAKEUP" ]; then
+      printf '%s\n' "$dev" > "$ACPI_WAKEUP"
+    fi
+  fi
+}
+
+guard_acpi_wakeup_pre() {
+  for dev in $SPURIOUS_WAKEUP_DEVS; do
+    set_acpi_wakeup "$dev" disabled
+  done
+  rm -f "$LID0_MARKER"
+  if [ -r "$LID_STATE" ] && grep -qi 'open' "$LID_STATE"; then
+    if acpi_wakeup_is LID0 enabled; then
+      set_acpi_wakeup LID0 disabled
+      : > "$LID0_MARKER"
+      echo "macbook10-1-sleep: pre $1: lid open — temporarily disabled LID0 wakeup"
+    fi
+  fi
+}
+
+restore_acpi_wakeup_post() {
+  if [ -f "$LID0_MARKER" ]; then
+    rm -f "$LID0_MARKER"
+    if acpi_wakeup_is LID0 disabled; then
+      set_acpi_wakeup LID0 enabled
+      echo "macbook10-1-sleep: post $1: re-enabled LID0 wakeup"
+    fi
   fi
 }
 
@@ -87,9 +144,11 @@ case "${1:-}" in
     disable_nvme_d3cold
     unload_facetimehd "$2"
     unload_brcmfmac "$2"
+    guard_acpi_wakeup_pre "$2"
     ;;
   post)
     disable_nvme_d3cold
+    restore_acpi_wakeup_post "$2"
     load_brcmfmac "$2"
     load_facetimehd "$2"
     ;;

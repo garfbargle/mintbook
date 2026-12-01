@@ -93,10 +93,23 @@ def collect_checks():
         f'0000:01:00.0 d3cold_allowed={d3cold or "missing"} (want 0)')
 
     svc_exists = os.path.exists('/etc/systemd/system/macbook10-1-nvme-sleep.service')
-    hook_exists = os.access('/usr/lib/systemd/system-sleep/macbook10-1-sleep', os.X_OK)
+    hook_path = '/usr/lib/systemd/system-sleep/macbook10-1-sleep'
+    hook_exists = os.access(hook_path, os.X_OK)
     add('Sleep', 'Boot service & sleep hook',
         PASS if (svc_exists and hook_exists) else WARN,
         f'service={"yes" if svc_exists else "no"}, sleep-hook={"yes" if hook_exists else "no"}')
+
+    wakeup_text = read_text('/proc/acpi/wakeup')
+    xhc_disabled = bool(re.search(r'(?m)^XHC1\s+.*\*disabled\b', wakeup_text))
+    hook_has_lid_guard = 'LID0_MARKER' in read_text(hook_path)
+    if xhc_disabled and hook_has_lid_guard:
+        add('Sleep', 'ACPI wakeup guard', PASS,
+            'XHC1/ARPT/RP* disabled · open-lid LID0 guard installed')
+    else:
+        add('Sleep', 'ACPI wakeup guard', WARN,
+            f'XHC1={"disabled" if xhc_disabled else "enabled"}, '
+            f'LID0-guard={"yes" if hook_has_lid_guard else "no"} '
+            '(run sudo macbook10-1/bin/system-install)')
 
     # --- Audio ---
     rc, mod_path, _ = run_cmd(['modinfo', '-n', 'snd_hda_codec_cs420x'])
@@ -207,8 +220,28 @@ def collect_checks():
             sc_dir = json.loads(read_text(sc_cfg)).get('save_dir', sc_dir)
         except ValueError:
             pass
-    add('Desktop', 'Screenshot shortcuts', PASS if sc_ok else WARN,
-        f'Cmd+Shift+3/4/5 -> {sc_dir} (silent + toast)' if sc_ok else 'run macbook10-1/bin/screenshot-keys')
+    gwl_conflict = False
+    gwl_dir = os.path.expanduser('~/.config/cinnamon/spices/grouped-window-list@cinnamon.org')
+    if os.path.isdir(gwl_dir):
+        for fn in sorted(os.listdir(gwl_dir)):
+            if not fn.endswith('.json'):
+                continue
+            try:
+                gwl_data = json.loads(read_text(os.path.join(gwl_dir, fn)))
+                entry = gwl_data.get('super-num-hotkeys')
+                if isinstance(entry, dict) and entry.get('value'):
+                    gwl_conflict = True
+                    break
+            except ValueError:
+                pass
+    if sc_ok and not gwl_conflict:
+        add('Desktop', 'Screenshot shortcuts', PASS,
+            f'Cmd+Shift+3/4/5 -> {sc_dir} (silent + toast)')
+    elif sc_ok and gwl_conflict:
+        add('Desktop', 'Screenshot shortcuts', WARN,
+            'grouped-window-list super-num-hotkeys collides with Cmd+Shift+3/5 (rerun macbook10-1/bin/screenshot-keys)')
+    else:
+        add('Desktop', 'Screenshot shortcuts', WARN, 'run macbook10-1/bin/screenshot-keys')
 
     _, sun_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-sun-theme.timer'])
     rc_cs, cs_out, _ = run_cmd(['gsettings', 'get', 'org.x.apps.portal', 'color-scheme'])

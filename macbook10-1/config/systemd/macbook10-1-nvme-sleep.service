@@ -1,10 +1,10 @@
 [Unit]
-Description=Disable PCIe D3cold on Apple S3X NVMe controller (MacBook10,1 S3 wake fix)
+Description=Disable NVMe PCIe D3cold and spurious ACPI wakeups (MacBook10,1 S3 sleep fix)
 After=local-fs.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/sh -c 'if [ -w /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed ]; then echo 0 > /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed; fi'
+ExecStart=/bin/sh -c 'if [ -w /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed ]; then echo 0 > /sys/bus/pci/devices/0000:01:00.0/d3cold_allowed; fi; if [ -w /proc/acpi/wakeup ]; then for dev in XHC1 ARPT RP01 RP09 RP10; do grep -qE "^${dev}[[:space:]].*\*enabled([[:space:]]|$)" /proc/acpi/wakeup && printf "%s\n" "$dev" > /proc/acpi/wakeup; done; fi; exit 0'
 RemainAfterExit=yes
 
 [Install]
