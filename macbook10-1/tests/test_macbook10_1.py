@@ -661,11 +661,21 @@ class FastMenuAndInputBoostTests(unittest.TestCase):
             self.assertRegex(closed_txt, r'(?m)^XHC1\s+.*\*disabled')
             self.assertFalse((t / 'macbook10-1-sleep-lid0').exists())
 
+            # Case 3: boot mode -> sets NVMe d3cold=0 and disables spurious wakeups without touching LID0/SPIT
+            fake_d3cold.write_text('1\n', encoding='utf-8')
+            fake_wakeup.write_text(sample_wakeup, encoding='utf-8')
+            subprocess.run([str(hook), 'boot'], env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(fake_d3cold.read_text(encoding='utf-8').strip(), '0')
+            boot_txt = fake_wakeup.read_text(encoding='utf-8')
+            for dev in ('XHC1', 'ARPT', 'RP01', 'RP09', 'RP10'):
+                self.assertRegex(boot_txt, rf'(?m)^{dev}\s+.*\*disabled')
+            self.assertRegex(boot_txt, r'(?m)^SPIT\s+.*\*enabled')
+            self.assertRegex(boot_txt, r'(?m)^LID0\s+.*\*enabled')
+
         svc_txt = (ROOT / 'config/systemd/macbook10-1-nvme-sleep.service').read_text(encoding='utf-8')
-        for dev in ('XHC1', 'ARPT', 'RP01', 'RP09', 'RP10'):
-            self.assertIn(dev, svc_txt)
-        self.assertNotIn('SPIT', svc_txt)
-        self.assertNotIn('LID0', svc_txt)
+        self.assertIn('ExecStart=/usr/lib/systemd/system-sleep/macbook10-1-sleep boot', svc_txt)
+        self.assertNotIn('$', svc_txt)
+        self.assertNotIn('%', svc_txt)
 
     def test_screenshot_keys_disables_and_restores_gwl_super_num_hotkeys(self):
         import json

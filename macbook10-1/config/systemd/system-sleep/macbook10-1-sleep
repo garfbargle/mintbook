@@ -58,10 +58,14 @@ set_acpi_wakeup() {
   fi
 }
 
-guard_acpi_wakeup_pre() {
+disable_spurious_acpi_wakeups() {
   for dev in $SPURIOUS_WAKEUP_DEVS; do
     set_acpi_wakeup "$dev" disabled
   done
+}
+
+guard_acpi_wakeup_pre() {
+  disable_spurious_acpi_wakeups
   rm -f "$LID0_MARKER"
   if [ -r "$LID_STATE" ] && grep -qi 'open' "$LID_STATE"; then
     if acpi_wakeup_is LID0 enabled; then
@@ -133,6 +137,12 @@ load_facetimehd() {
     fi
   fi
 }
+
+if [ "${1:-}" = boot ]; then
+  disable_nvme_d3cold
+  disable_spurious_acpi_wakeups
+  exit 0
+fi
 
 case "${2:-}" in
   suspend|hibernate|hybrid-sleep|suspend-then-hibernate) ;;
