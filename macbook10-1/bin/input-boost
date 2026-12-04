@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""MacBook10,1 HWP input-boost — lift Intel HWP EPP the moment you press a key or click.
+
+On Kaby Lake-Y (Core i7-7Y75), power-profiles-daemon's `power-saver` sets Intel HWP
+`energy_performance_preference = power`, which hard-pins all cores at 500-600 MHz
+even under interactive bursts (making Cmd -> Mint menu take 420-730+ ms), and
+`balanced` on battery uses `balance_power` (~1.3 GHz).
+
+Listening to XInput 2.2 raw key and button presses (never pointer motion, zero idle
+wakeups in select()), this daemon boosts to `performance` on key-down / button-down
+so the CPU is already at ~3.2-3.6 GHz by the time `Super` key-up or a click runs UI
+work, then drops back to the active power profile after HOLD seconds of inactivity
+(capped at MAXBOOST seconds continuous with REARM seconds cooldown).
+
+Backends (auto-selected):
+  1. sysfs: direct writes to /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference
+     (<0.1 ms, zero PPD UI side-effects; enabled by macbook10-1/bin/system-install).
+  2. ppd:   org.freedesktop.UPower.PowerProfiles HoldProfile('performance') / ReleaseProfile
+     (works in user-space with zero root required; auto-releases on exit/crash).
+"""
+import argparse
+import ctypes
+import glob
+import os
+from pathlib import Path
+import select
+import signal
+import sys
+import time
+
+EPP_GLOB = '/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference'
+HWP_DYN_BOOST = '/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost'
+ADP_ONLINE = '/sys/class/power_supply/ADP1/online'
+
+HOLD = float(os.environ.get('HOLD', '2.0'))
+MAXBOOST = float(os.environ.get('MAXBOOST', '8.0'))
+REARM = float(os.environ.get('REARM', '1.0'))
+REPORT = float(os.environ.get('REPORT', '600.0'))
+
+GENERIC_EVENT = 35
+XI_RAW_KEY_PRESS, XI_RAW_BUTTON_PRESS = 13, 15
+XI_ALL_MASTER_DEVICES = 1
+
+PPD_CANDIDATES = (
+    ('org.freedesktop.UPower.PowerProfiles', '/org/freedesktop/UPower/PowerProfiles',
+     'org.freedesktop.UPower.PowerProfiles'),
+    ('net.hadess.PowerProfiles', '/net/hadess/PowerProfiles',
+     'net.hadess.PowerProfiles'),
+)
+
+
+class XIEventMask(ctypes.Structure):
+    _fields_ = [
+        ('deviceid', ctypes.c_int),
+        ('mask_len', ctypes.c_int),
+        ('mask', ctypes.POINTER(ctypes.c_ubyte)),
+    ]
+
+
+class XEvent(ctypes.Union):
+    _fields_ = [('type', ctypes.c_int), ('pad', ctypes.c_long * 24)]
+
+
+def read_text(path, default=''):
+    try:
+        return Path(path).read_text(encoding='utf-8').strip()
+    except OSError:
+        return default
+
+
+def is_ac_online(adp_path=ADP_ONLINE):
+    raw = read_text(adp_path)
+    return raw != '0' if raw else True
+
+
+def baseline_epp_for_profile(profile, ac_online=True):
+    """Map a power-profiles-daemon profile name + AC state to Intel HWP EPP."""
+    if profile == 'power-saver':
+        return 'power'
+    if profile == 'performance':
+        return 'performance'
+    if profile == 'balanced':
+        return 'balance_performance' if ac_online else 'balance_power'
+    return None
+
+
+def discover_epp_paths(pattern=EPP_GLOB):
+    return sorted(glob.glob(pattern))
+
+
+def _open_ppd_proxies():
+    from gi.repository import Gio  # lazy import so unit tests work without GI/D-Bus
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+    for bus_name, obj_path, iface in PPD_CANDIDATES:
+        try:
+            proxy = Gio.DBusProxy.new_sync(
+                bus, Gio.DBusProxyFlags.NONE, None, bus_name, obj_path, iface, None,
+            )
+            props = Gio.DBusProxy.new_sync(
+                bus, Gio.DBusProxyFlags.NONE, None,
+                bus_name, obj_path, 'org.freedesktop.DBus.Properties', None,
+            )
+            # Probe ActiveProfile to confirm the service is actually present.
+            from gi.repository import GLib
+            props.call_sync(
+                'Get', GLib.Variant('(ss)', (iface, 'ActiveProfile')),
+                Gio.DBusCallFlags.NONE, 1000, None,
+            )
+            return proxy, props, iface
+        except Exception:
+            continue
+    return None, None, None
+
+
+def query_ppd_profile(props=None, iface=None):
+    try:
+        from gi.repository import Gio, GLib
+        if props is None or iface is None:
+            _proxy, props, iface = _open_ppd_proxies()
+        if props is None:
+            return None
+        res = props.call_sync(
+            'Get', GLib.Variant('(ss)', (iface, 'ActiveProfile')),
+            Gio.DBusCallFlags.NONE, 1000, None,
+        )
+        return res.unpack()[0]
+    except Exception:
+        return None
+
+
+class SysfsEppBackend:
+    """Direct per-CPU Intel HWP EPP writer (<0.1 ms, no D-Bus roundtrip)."""
+
+    name = 'sysfs'
+
+    def __init__(self, epp_paths=None, profile_reader=query_ppd_profile,
+                 ac_reader=is_ac_online, boost_epp='performance'):
+        self.epp_paths = list(epp_paths) if epp_paths is not None else discover_epp_paths()
+        self.profile_reader = profile_reader
+        self.ac_reader = ac_reader
+        self.boost_epp = boost_epp
+        self._saved_epp = None
+
+    def available(self):
+        return bool(self.epp_paths) and all(os.access(p, os.W_OK) for p in self.epp_paths)
+
+    def current_epp(self):
+        return read_text(self.epp_paths[0]) if self.epp_paths else ''
+
+    def _write_all(self, value):
+        for p in self.epp_paths:
+            with open(p, 'w', encoding='utf-8') as f:
+                f.write(value + '\n')
+
+    def boost(self):
+        cur = self.current_epp()
+        if not cur or cur == self.boost_epp:
+            return False
+        self._saved_epp = cur
+        self._write_all(self.boost_epp)
+        return True
+
+    def restore(self):
+        if self._saved_epp is None:
+            return
+        target = self._saved_epp
+        self._saved_epp = None
+        # Respect profile or AC changes made during the boost window.
+        prof = self.profile_reader() if self.profile_reader else None
+        mapped = baseline_epp_for_profile(prof, self.ac_reader()) if prof else None
+        if mapped:
+            target = mapped
+        try:
+            self._write_all(target)
+        except OSError:
+            pass
+
+
+class PpdHoldBackend:
+    """User-space fallback using power-profiles-daemon HoldProfile/ReleaseProfile."""
+
+    name = 'ppd'
+
+    def __init__(self, boost_profile='performance'):
+        self.boost_profile = boost_profile
+        self._proxy = None
+        self._props = None
+        self._iface = None
+        self._cookie = None
+
+    def _ensure_connected(self):
+        if self._proxy is None:
+            self._proxy, self._props, self._iface = _open_ppd_proxies()
+        return self._proxy is not None
+
+    def available(self):
+        return self._ensure_connected()
+
+    def boost(self):
+        if self._cookie is not None:
+            return False
+        if not self._ensure_connected():
+            return False
+        cur = query_ppd_profile(self._props, self._iface)
+        if cur == self.boost_profile:
+            return False
+        try:
+            from gi.repository import Gio, GLib
+            res = self._proxy.call_sync(
+                'HoldProfile',
+                GLib.Variant('(sss)', (self.boost_profile, 'Interactive input burst', 'mintbook-input-boost')),
+                Gio.DBusCallFlags.NONE, 1000, None,
+            )
+            self._cookie = int(res.unpack()[0])
+            return True
+        except Exception:
+            self._cookie = None
+            return False
+
+    def restore(self):
+        if self._cookie is None:
+            return
+        cookie = self._cookie
+        self._cookie = None
+        if self._proxy is None:
+            return
+        try:
+            from gi.repository import Gio, GLib
+            self._proxy.call_sync(
+                'ReleaseProfile', GLib.Variant('(u)', (cookie,)),
+                Gio.DBusCallFlags.NONE, 1000, None,
+            )
+        except Exception:
+            # Hold may already have been released if user switched profiles manually.
+            pass
+
+
+class BoostController:
+    """Input-triggered boost state machine with HOLD, MAXBOOST, and REARM bounds."""
+
+    def __init__(self, backend, hold_s=HOLD, max_boost_s=MAXBOOST, rearm_s=REARM):
+        self.backend = backend
+        self.hold_s = hold_s
+        self.max_boost_s = max_boost_s
+        self.rearm_s = rearm_s
+        self.boosted = False
+        self.spent = False
+        self.start = 0.0
+        self.last = 0.0
+        self.boosts = 0
+        self.uncapped = 0.0
+
+    def on_input(self, now):
+        if self.spent and (now - self.last) >= self.rearm_s:
+            self.spent = False
+        self.last = now
+        if not self.boosted and not self.spent:
+            if self.backend.boost():
+                self.boosted = True
+                self.start = now
+                self.boosts += 1
+
+    def on_tick(self, now):
+        if self.boosted and (now >= self.last + self.hold_s or now >= self.start + self.max_boost_s):
+            self.spent = now >= self.start + self.max_boost_s
+            self.backend.restore()
+            self.boosted = False
+            self.uncapped += max(0.0, now - self.start)
+
+    def next_timeout(self, now):
+        if not self.boosted:
+            return None
+        deadline = min(self.last + self.hold_s, self.start + self.max_boost_s)
+        return max(0.0, deadline - now)
+
+    def shutdown(self):
+        if self.boosted:
+            self.backend.restore()
+            self.boosted = False
+
+
+def select_backend(mode='auto'):
+    sysfs_be = SysfsEppBackend()
+    if mode == 'sysfs':
+        if not sysfs_be.available():
+            sys.exit('input-boost: sysfs EPP files are not writable; run sudo macbook10-1/bin/system-install')
+        return sysfs_be
+    if mode == 'auto' and sysfs_be.available():
+        return sysfs_be
+    ppd_be = PpdHoldBackend()
+    if ppd_be.available():
+        return ppd_be
+    sys.exit('input-boost: neither writable sysfs EPP nor power-profiles-daemon D-Bus is available')
+
+
+def open_x():
+    x11 = ctypes.CDLL('libX11.so.6')
+    xi = ctypes.CDLL('libXi.so.6')
+    dp, ip = ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)
+    x11.XOpenDisplay.restype, x11.XOpenDisplay.argtypes = dp, [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype, x11.XDefaultRootWindow.argtypes = ctypes.c_ulong, [dp]
+    x11.XConnectionNumber.argtypes = [dp]
+    x11.XPending.argtypes = [dp]
+    x11.XNextEvent.argtypes = [dp, ctypes.c_void_p]
+    x11.XFlush.argtypes = [dp]
+    x11.XQueryExtension.argtypes = [dp, ctypes.c_char_p, ip, ip, ip]
+    xi.XIQueryVersion.argtypes = [dp, ip, ip]
+    xi.XISelectEvents.argtypes = [dp, ctypes.c_ulong, ctypes.POINTER(XIEventMask), ctypes.c_int]
+
+    dpy = x11.XOpenDisplay(None)
+    if not dpy:
+        sys.exit('input-boost: cannot open the X display (is DISPLAY set?)')
+    opcode, first_ev, first_err = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if not x11.XQueryExtension(
+        dpy, b'XInputExtension', ctypes.byref(opcode), ctypes.byref(first_ev), ctypes.byref(first_err)
+    ):
+        sys.exit('input-boost: no XInput extension')
+    major, minor = ctypes.c_int(2), ctypes.c_int(2)
+    if xi.XIQueryVersion(dpy, ctypes.byref(major), ctypes.byref(minor)) != 0:
+        sys.exit('input-boost: XInput 2.2 not available')
+    bits = (ctypes.c_ubyte * 2)()
+    for e in (XI_RAW_KEY_PRESS, XI_RAW_BUTTON_PRESS):
+        bits[e >> 3] |= 1 << (e & 7)
+    mask = XIEventMask(XI_ALL_MASTER_DEVICES, len(bits), bits)
+    xi.XISelectEvents(dpy, x11.XDefaultRootWindow(dpy), ctypes.byref(mask), 1)
+    x11.XFlush(dpy)
+    return x11, dpy
+
+
+def print_status():
+    sysfs_be = SysfsEppBackend()
+    epp = sysfs_be.current_epp() or 'unavailable'
+    dyn = read_text(HWP_DYN_BOOST, 'unavailable')
+    prof = query_ppd_profile() or 'unavailable'
+    backend = 'sysfs' if sysfs_be.available() else ('ppd' if PpdHoldBackend().available() else 'none')
+    print(f'backend={backend} profile={prof} epp={epp} hwp_dynamic_boost={dyn} ac={"online" if is_ac_online() else "battery"}')
+    return 0 if backend != 'none' else 1
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='MacBook10,1 HWP input-boost daemon')
+    parser.add_argument('--backend', choices=('auto', 'sysfs', 'ppd'), default='auto',
+                        help='Boost backend (default: auto = sysfs if writable, else ppd)')
+    parser.add_argument('--status', action='store_true', help='Show backend, profile, and EPP status')
+    args = parser.parse_args(argv)
+
+    if args.status:
+        return print_status()
+
+    backend = select_backend(args.backend)
+    ctrl = BoostController(backend, hold_s=HOLD, max_boost_s=MAXBOOST, rearm_s=REARM)
+
+    stop = False
+
+    def _handle_signal(_signum, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    x11, dpy = open_x()
+    fd = x11.XConnectionNumber(dpy)
+    ev = XEvent()
+
+    report_at = time.monotonic() + REPORT
+    print(
+        f'input-boost: backend={backend.name} hold={HOLD:g}s max={MAXBOOST:g}s rearm={REARM:g}s',
+        flush=True,
+    )
+
+    try:
+        while not stop:
+            pressed = False
+            while x11.XPending(dpy):
+                x11.XNextEvent(dpy, ctypes.byref(ev))
+                pressed |= ev.type == GENERIC_EVENT
+            now = time.monotonic()
+
+            if pressed:
+                ctrl.on_input(now)
+            ctrl.on_tick(now)
+
+            if now >= report_at:
+                if ctrl.boosts:
+                    print(
+                        f'last {REPORT:g}s: {ctrl.boosts} boosts, {ctrl.uncapped:.1f}s boosted',
+                        flush=True,
+                    )
+                ctrl.boosts = 0
+                ctrl.uncapped = 0.0
+                report_at = now + REPORT
+
+            timeout = ctrl.next_timeout(now)
+            try:
+                select.select([fd], [], [], timeout)
+            except InterruptedError:
+                continue
+    finally:
+        ctrl.shutdown()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

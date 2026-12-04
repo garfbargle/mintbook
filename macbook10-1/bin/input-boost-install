@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""Install (or remove) the MacBook10,1 HWP input-boost user service.
+
+No sudo required: uses direct sysfs EPP writes automatically if
+`sudo macbook10-1/bin/system-install` has been run, and otherwise falls back
+seamlessly to power-profiles-daemon HoldProfile/ReleaseProfile over D-Bus.
+
+Usage:
+  input-boost-install
+  input-boost-install --check
+  input-boost-install --revert
+"""
+import argparse
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+ROOT_DIR = SCRIPT_DIR.parent
+UNIT_NAME = 'macbook10-1-input-boost.service'
+BIN_SRC = SCRIPT_DIR / 'input-boost'
+UNIT_SRC = ROOT_DIR / 'config/systemd' / UNIT_NAME
+
+
+def paths(home=None):
+    base = Path(home) if home else Path.home()
+    return {
+        'bin': base / '.local/bin/macbook10-1-input-boost',
+        'unit': base / '.config/systemd/user' / UNIT_NAME,
+    }
+
+
+def link_force(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def install_service(home=None, enable_live=True):
+    p = paths(home)
+    link_force(BIN_SRC, p['bin'])
+    p['unit'].parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(UNIT_SRC, p['unit'])
+
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=True)
+        subprocess.run(['systemctl', '--user', 'enable', '--now', UNIT_NAME], check=True)
+        subprocess.run(['systemctl', '--user', 'restart', UNIT_NAME], check=True)
+
+    print(f'Installed & started {UNIT_NAME}')
+    return 0
+
+
+def check_service(home=None, check_live=True):
+    p = paths(home)
+    issues = []
+    if not p['bin'].exists():
+        issues.append(f'missing {p["bin"]}')
+    if not p['unit'].exists():
+        issues.append(f'missing {p["unit"]}')
+    if check_live:
+        res = subprocess.run(
+            ['systemctl', '--user', 'is-active', UNIT_NAME],
+            capture_output=True, text=True,
+        )
+        if res.stdout.strip() != 'active':
+            issues.append(f'{UNIT_NAME} is {res.stdout.strip() or "inactive"}')
+    if issues:
+        print('NOT APPLIED: ' + '; '.join(issues))
+        return 1
+    print(f'OK: {UNIT_NAME} active')
+    return 0
+
+
+def revert_service(home=None, enable_live=True):
+    p = paths(home)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'disable', '--now', UNIT_NAME], check=False)
+    p['unit'].unlink(missing_ok=True)
+    p['bin'].unlink(missing_ok=True)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+    print(f'Removed {UNIT_NAME} and helper symlink.')
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description='Install MacBook10,1 HWP input-boost user service')
+    parser.add_argument('--check', action='store_true', help='Verify installation without changing anything')
+    parser.add_argument('--revert', '--uninstall', dest='revert', action='store_true',
+                        help='Stop, disable, and remove the user service')
+    args = parser.parse_args(argv)
+
+    if args.check:
+        return check_service()
+    if args.revert:
+        return revert_service()
+    return install_service()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

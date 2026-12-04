@@ -233,6 +233,14 @@ def collect_checks():
         f'timer active · portal={cs_out.strip(chr(39))}' if sun_active == 'active'
         else 'run macbook10-1/bin/sun-theme install')
 
+    ext_js = os.path.expanduser(
+        '~/.local/share/cinnamon/extensions/mintbook-fast-menu@garfbargle/extension.js')
+    rc_ext, ext_out, _ = run_cmd(['gsettings', 'get', 'org.cinnamon', 'enabled-extensions'])
+    fast_menu_ok = os.path.exists(ext_js) and 'mintbook-fast-menu@garfbargle' in ext_out
+    add('Desktop', 'Fast Mint menu focus', PASS if fast_menu_ok else WARN,
+        'mintbook-fast-menu@garfbargle enabled' if fast_menu_ok
+        else 'run macbook10-1/bin/fast-menu-install')
+
     # --- Memory / Zram & Thermals ---
     swaps = read_text('/proc/swaps')
     add('System', 'Zram swap', PASS if '/dev/zram' in swaps else WARN,
@@ -245,6 +253,23 @@ def collect_checks():
     td_ok = (td_active == 'active' and rapl_ok and 'intel_rapl_msr' in thermal_mod and thermal_dropin)
     add('System', 'thermald & RAPL sensors', PASS if td_ok else WARN,
         f'thermald={td_active or "?"}, rapl={"yes" if rapl_ok else "no"}, early-load={"yes" if thermal_dropin else "no"}')
+
+    # --- Power & Responsiveness ---
+    _, ib_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-input-boost.service'])
+    rc_pp, pp_out, _ = run_cmd(['powerprofilesctl', 'get'])
+    epp_path = '/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference'
+    epp_val = read_text(epp_path, '?')
+    epp_mode = 'sysfs' if os.access(epp_path, os.W_OK) else 'ppd'
+    prof = pp_out if rc_pp == 0 and pp_out else '?'
+    if ib_active == 'active':
+        add('Power', 'HWP input-boost', PASS,
+            f'active ({epp_mode} backend) · profile={prof} · epp={epp_val}')
+    elif prof == 'power-saver':
+        add('Power', 'HWP input-boost', WARN,
+            f'inactive while profile=power-saver (epp={epp_val} pins CPU at ~600 MHz — run macbook10-1/bin/input-boost-install)')
+    else:
+        add('Power', 'HWP input-boost', WARN,
+            f'inactive · profile={prof} · epp={epp_val} (run macbook10-1/bin/input-boost-install)')
 
     # --- Battery & Thermals ---
     cap_now = read_text('/sys/class/power_supply/BAT0/charge_now')

@@ -507,5 +507,145 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
         self.assertIn('SUBSYSTEM=="drm"', udev)
 
 
+class FastMenuAndInputBoostTests(unittest.TestCase):
+    def test_fast_menu_extension_metadata_and_install_revert(self):
+        import json
+
+        meta = json.loads(
+            (ROOT / 'extension/mintbook-fast-menu@garfbargle/metadata.json').read_text(encoding='utf-8')
+        )
+        self.assertEqual(meta['uuid'], 'mintbook-fast-menu@garfbargle')
+        self.assertIn('6.6', meta['cinnamon-version'])
+        self.assertIn('url', meta)
+
+        ext_js = (ROOT / 'extension/mintbook-fast-menu@garfbargle/extension.js').read_text(encoding='utf-8')
+        for fn in ('function init(', 'function enable(', 'function disable('):
+            self.assertIn(fn, ext_js)
+
+        mod = load_script('fast_menu_install_mod', ROOT / 'bin/fast-menu-install')
+        added, changed = mod.add_extension_entry(['other@ext'])
+        self.assertTrue(changed)
+        self.assertEqual(added, ['other@ext', mod.UUID])
+        added_again, changed_again = mod.add_extension_entry(added)
+        self.assertFalse(changed_again)
+        self.assertEqual(added_again, added)
+        removed, r_changed = mod.remove_extension_entry(added)
+        self.assertTrue(r_changed)
+        self.assertEqual(removed, ['other@ext'])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(mod.install_extension(home=tmp, enable_live=False), 0)
+            self.assertEqual(mod.check_extension(home=tmp, check_live=False), 0)
+            p = mod.paths(tmp)
+            self.assertTrue((p['ext_dir'] / 'extension.js').exists())
+            self.assertEqual(mod.uninstall_extension(home=tmp, enable_live=False), 0)
+            self.assertFalse(p['ext_dir'].exists())
+
+    def test_input_boost_controller_hold_maxboost_rearm_and_shutdown(self):
+        mod = load_script('input_boost_mod', ROOT / 'bin/input-boost')
+
+        class FakeBackend:
+            name = 'fake'
+
+            def __init__(self):
+                self.calls = []
+
+            def boost(self):
+                self.calls.append('boost')
+                return True
+
+            def restore(self):
+                self.calls.append('restore')
+
+        be = FakeBackend()
+        ctrl = mod.BoostController(be, hold_s=2.0, max_boost_s=5.0, rearm_s=1.0)
+
+        # Idle -> no timeout
+        self.assertIsNone(ctrl.next_timeout(0.0))
+
+        # Press at t=10.0 -> boosts immediately
+        ctrl.on_input(10.0)
+        self.assertTrue(ctrl.boosted)
+        self.assertEqual(be.calls, ['boost'])
+        self.assertAlmostEqual(ctrl.next_timeout(10.0), 2.0)
+
+        # Another press at t=11.5 extends hold (still capped by start+5 = 15.0)
+        ctrl.on_input(11.5)
+        ctrl.on_tick(11.5)
+        self.assertTrue(ctrl.boosted)
+        self.assertAlmostEqual(ctrl.next_timeout(11.5), 2.0)
+
+        # Continuous presses hit max_boost_s at t=15.0 -> restores & marks spent
+        ctrl.on_input(13.5)
+        ctrl.on_input(14.5)
+        ctrl.on_tick(15.0)
+        self.assertFalse(ctrl.boosted)
+        self.assertTrue(ctrl.spent)
+        self.assertEqual(be.calls, ['boost', 'restore'])
+
+        # Input before rearm_s (0.5s after last=14.5 -> t=15.2) stays spent
+        ctrl.on_input(15.2)
+        self.assertFalse(ctrl.boosted)
+        self.assertEqual(be.calls, ['boost', 'restore'])
+
+        # Quiet gap >= rearm_s (1.1s after last=15.2 -> t=16.3) re-arms and boosts
+        ctrl.on_input(16.3)
+        self.assertTrue(ctrl.boosted)
+        self.assertEqual(be.calls, ['boost', 'restore', 'boost'])
+
+        # Clean shutdown restores active boost
+        ctrl.shutdown()
+        self.assertFalse(ctrl.boosted)
+        self.assertEqual(be.calls, ['boost', 'restore', 'boost', 'restore'])
+
+    def test_input_boost_sysfs_backend_and_profile_restore(self):
+        mod = load_script('input_boost_mod', ROOT / 'bin/input-boost')
+        self.assertEqual(mod.baseline_epp_for_profile('power-saver', ac_online=False), 'power')
+        self.assertEqual(mod.baseline_epp_for_profile('balanced', ac_online=False), 'balance_power')
+        self.assertEqual(mod.baseline_epp_for_profile('balanced', ac_online=True), 'balance_performance')
+        self.assertEqual(mod.baseline_epp_for_profile('performance', ac_online=False), 'performance')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            epps = [Path(tmp) / f'cpu{i}_epp' for i in range(2)]
+            for p in epps:
+                p.write_text('power\n', encoding='utf-8')
+            active_profile = ['power-saver']
+            ac_state = [False]
+            be = mod.SysfsEppBackend(
+                epp_paths=[str(p) for p in epps],
+                profile_reader=lambda: active_profile[0],
+                ac_reader=lambda: ac_state[0],
+            )
+            self.assertTrue(be.available())
+            self.assertTrue(be.boost())
+            self.assertEqual([p.read_text(encoding='utf-8').strip() for p in epps], ['performance', 'performance'])
+            # Already at performance -> second boost is a no-op
+            self.assertFalse(be.boost())
+            # User switches to balanced on AC during boost -> restore applies new baseline
+            active_profile[0] = 'balanced'
+            ac_state[0] = True
+            be.restore()
+            self.assertEqual(
+                [p.read_text(encoding='utf-8').strip() for p in epps],
+                ['balance_performance', 'balance_performance'],
+            )
+
+    def test_input_boost_install_revert_and_hwp_tmpfiles(self):
+        mod = load_script('input_boost_install_mod', ROOT / 'bin/input-boost-install')
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(mod.install_service(home=tmp, enable_live=False), 0)
+            self.assertEqual(mod.check_service(home=tmp, check_live=False), 0)
+            p = mod.paths(tmp)
+            self.assertTrue(p['bin'].is_symlink())
+            self.assertTrue(p['unit'].exists())
+            self.assertEqual(mod.revert_service(home=tmp, enable_live=False), 0)
+            self.assertFalse(p['bin'].exists())
+            self.assertFalse(p['unit'].exists())
+
+        hwp_conf = (ROOT / 'config/tmpfiles.d/macbook10-1-hwp.conf').read_text(encoding='utf-8')
+        self.assertIn('hwp_dynamic_boost', hwp_conf)
+        self.assertIn('energy_performance_preference', hwp_conf)
+
+
 if __name__ == '__main__':
     unittest.main()

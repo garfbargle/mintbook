@@ -24,9 +24,10 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 | **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
 | **Quick Share (`mintdrop`)** | Native LAN + Android Quick Share file & link sharing with zero idle daemon | [`bin/mintdrop-install`](bin/mintdrop-install) arms systemd socket `:8771`, Nemo right-click **"Send with Mintdrop"**, and panel icon [`mintbook-drop@garfbargle`](applet/mintbook-drop@garfbargle/) |
 | **Screenshots** | MacBook keyboards have no `Print` key, and Cinnamon's `gnome-screenshot --area` pops up a modal Save dialog whose clipboard clears on close | [`bin/screenshot-keys`](bin/screenshot-keys) + [`bin/snap`](bin/snap) + [`bin/snap-toast`](bin/snap-toast) bind `Cmd+Shift+3/4/5` to silent `~/Desktop` capture (+ `Ctrl` for clipboard) with a bottom-right Retina thumbnail toast, right-click Copy/Open/Trash, and persistent X11 clipboard |
+| **Snappy `Cmd` / Mint menu** | `power-saver` (`EPP=power`) pins Kaby Lake-Y at ~600 MHz, and Cinnamon's `PopupMenuManager` briefly focuses `StBin.menu` before `searchEntry`, triggering ~280–1,080 redundant `StWidget` style passes (420–730+ ms `Cmd` → paint) | [`bin/input-boost-install`](bin/input-boost-install) lifts HWP EPP to `performance` on key/button press (dropping back after 2 s idle) + [`bin/fast-menu-install`](bin/fast-menu-install) enables [`mintbook-fast-menu@garfbargle`](extension/mintbook-fast-menu@garfbargle/) to focus `searchEntry` directly (cutting style recalcs to 14 and `menu.open()` to ~9–12 ms) |
 | **Auto Light / Dark** | No built-in sunrise/sunset theme switching on Cinnamon | [`bin/sun-theme`](bin/sun-theme) computes exact local sunrise/sunset offline (NOAA math) and switches GTK, Cinnamon shell, and portal color-scheme in sync |
 | **Video decode** | YouTube serves AV1 (software `dav1d` CPU burn on fanless i7-7Y75) even though Intel HD 615 decodes VP9/H.264/HEVC in silicon | [`bin/firefox-video`](bin/firefox-video) disables AV1 only in Firefox `user.js` so YouTube serves hardware-decoded VP9/H.264 |
-| **Thermals & polish** | `thermald` starts before `coretemp`/`intel_rapl_msr` load (runs blind with zero zones); tiny 1× login box; 2 GB disk swapfile only; `ModemManager` spams logs | Early `modules-load.d` + `thermald` drop-in, `enable-hidpi=on`, `zstd` zram (`ram / 2`), optional [`bin/service-trim`](bin/service-trim), and [`bin/sleep-report`](bin/sleep-report) |
+| **Thermals & polish** | `thermald` starts before `coretemp`/`intel_rapl_msr` load (runs blind with zero zones); tiny 1× login box; 2 GB disk swapfile only; `ModemManager` spams logs | Early `modules-load.d` + `thermald` drop-in, `hwp_dynamic_boost=1` + EPP tmpfiles, `enable-hidpi=on`, `zstd` zram (`ram / 2`), optional [`bin/service-trim`](bin/service-trim), and [`bin/sleep-report`](bin/sleep-report) |
 
 ---
 
@@ -55,12 +56,18 @@ macbook10-1/bin/sun-theme install
 
 # 7. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
 macbook10-1/bin/firefox-video
+
+# 8. Fast Mint menu focus (eliminates redundant StWidget restyles on menu open)
+macbook10-1/bin/fast-menu-install
+
+# 9. HWP input-boost (lifts CPU EPP on key/click press, restores power profile when idle)
+macbook10-1/bin/input-boost-install
 ```
 
 ### System fixes (root via `sudo` or GUI `pkexec`)
 
 ```bash
-# Palm rejection, NVMe D3cold + Wi-Fi/camera S3 hook, thermald RAPL/coretemp fix, zram, login HiDPI
+# Palm rejection, NVMe D3cold + Wi-Fi/camera S3 hook, thermald RAPL/coretemp fix, HWP boost, zram, login HiDPI
 sudo macbook10-1/bin/system-install
 
 # Internal speakers (CS4208 DKMS driver + WirePlumber 0.4 softvol)
@@ -105,6 +112,8 @@ macbook10-1/bin/sun-theme uninstall
 macbook10-1/bin/cpu-applet-install --uninstall
 macbook10-1/bin/mintdrop-install --revert
 macbook10-1/bin/firefox-video --undo
+macbook10-1/bin/fast-menu-install --uninstall
+macbook10-1/bin/input-boost-install --revert
 sudo macbook10-1/bin/service-trim --undo
 sudo macbook10-1/bin/camera-install --uninstall
 sudo macbook10-1/bin/system-install --uninstall

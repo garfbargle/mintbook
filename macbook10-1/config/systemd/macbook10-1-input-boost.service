@@ -1,0 +1,14 @@
+[Unit]
+Description=MacBook10,1 HWP input-boost (lift EPP on key/button press)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+ExecStart=%h/.local/bin/macbook10-1-input-boost
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
