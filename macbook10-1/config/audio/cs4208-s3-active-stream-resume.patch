@@ -1,0 +1,48 @@
+--- a/patch_cirrus/patch_cirrus_a1534_pcm.h
++++ b/patch_cirrus/patch_cirrus_a1534_pcm.h
+@@ -20,6 +20,29 @@
+ 	cs4208_cur_stream_tag = stream_tag;	/* cache for live jack re-pointing */
+ 	cs4208_cur_format = format;
+ 	snd_hda_codec_setup_stream(codec, hinfo->nid, stream_tag, 0, format);
++
++	/* When an already-open speaker PCM resumes after S3 (or runtime PM)
++	 * without a fresh pcm_open(), cs_init()/snd_hda_regmap_sync() can
++	 * leave digital speaker converter 0x0a in D3 or stream=0.  Re-arm
++	 * 0x0a via play_a1534() before DMA starts. */
++	if (hinfo->nid == 0x04) {
++		unsigned int pwr = snd_hda_codec_read(codec, 0x0a, 0,
++						      AC_VERB_GET_POWER_STATE, 0);
++		unsigned int conv = snd_hda_codec_read(codec, 0x0a, 0,
++						       AC_VERB_GET_CONV, 0);
++		if ((pwr & 0x0f) != AC_PWRST_D0 || ((pwr >> 4) & 0x0f) != AC_PWRST_D0 ||
++		    (conv & 0xf0) == 0) {
++			play_a1534(codec);
++			if (spec && spec->a1534_snap.valid)
++				snd_hda_codec_write(codec, 0x0a, 0,
++						    AC_VERB_SET_CVT_CHAN_COUNT,
++						    spec->a1534_snap.cvt_chan_count & 0xff);
++		}
++		if (stream_tag)
++			snd_hda_codec_write(codec, 0x0a, 0,
++					    AC_VERB_SET_CHANNEL_STREAMID,
++					    (stream_tag << 4) & 0xf0);
++	}
+ 
+ 	if (spec->gen.pcm_playback_hook)
+ 		spec->gen.pcm_playback_hook(hinfo, codec, substream, HDA_GEN_PCM_ACT_PREPARE);
+@@ -535,6 +558,15 @@
+ 		return err;
+ 
+ 	snd_hda_regmap_sync(codec);
++	/* If a speaker playback stream stayed open across S3, cs_init() and
++	 * snd_hda_regmap_sync() just returned converter 0x0a to D3/stream=0
++	 * because snd_hda_gen does not track 0x0a.  Re-arm speakers now. */
++	if (cs4208_cur_stream_tag && !snd_hda_jack_detect(codec, 0x10)) {
++		play_a1534(codec);
++		snd_hda_codec_write(codec, 0x0a, 0,
++				    AC_VERB_SET_CHANNEL_STREAMID,
++				    (cs4208_cur_stream_tag << 4) & 0xf0);
++	}
+ 	if (spec->a1534_snap.valid)
+ 		snd_hda_codec_write(codec, 0x0a, 0, AC_VERB_SET_CVT_CHAN_COUNT,
+ 				    spec->a1534_snap.cvt_chan_count & 0xff);

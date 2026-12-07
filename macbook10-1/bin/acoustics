@@ -29,6 +29,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -37,6 +38,8 @@ PLUGIN_SRC = SCRIPT_DIR.parent / 'acoustics' / 'mintbook_acoustics.c'
 RAW_SINK = 'alsa_output.pci-0000_00_1f.3.analog-stereo'
 DSP_SINK = 'mintbook_acoustics_sink'
 WATCH_SERVICE = 'macbook10-1-acoustics-watch.service'
+CODEC_PATH = Path('/proc/asound/card0/codec#0')
+PCM_STATUS_PATH = Path('/proc/asound/card0/pcm0p/sub0/status')
 
 PROFILES = {
     'balanced': (0, 'Balanced', 'Rich, warm, wide Apple-grade daily voicing'),
@@ -158,15 +161,22 @@ def compile_plugin(so_path, src_path=PLUGIN_SRC):
     return so_path
 
 
-def find_dsp_node_id():
-    """Return PipeWire node ID of mintbook_acoustics_sink, or None."""
+def pw_dump_objects():
+    """Return parsed list of PipeWire objects from `pw-dump`, tolerating trailing frames."""
     try:
         res = subprocess.run(['pw-dump'], capture_output=True, text=True, timeout=4)
-        if res.returncode != 0:
-            return None
-        objs = json.loads(res.stdout)
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        objs, _ = json.JSONDecoder().raw_decode(res.stdout.lstrip())
+        return objs if isinstance(objs, list) else []
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None
+        return []
+
+
+def find_dsp_node_id(objs=None):
+    """Return PipeWire node ID of mintbook_acoustics_sink, or None."""
+    if objs is None:
+        objs = pw_dump_objects()
     for obj in objs:
         props = obj.get('info', {}).get('props', {})
         if props.get('node.name') == DSP_SINK:
@@ -357,13 +367,194 @@ def reconcile_routing(home=None):
     return None
 
 
+def parse_cs4208_speaker_converter(codec_text):
+    """Parse CS4208 digital speaker converter Node 0x0a stream and power state."""
+    in_0a = False
+    stream = None
+    actual_power = None
+    for line in codec_text.splitlines():
+        if line.startswith('Node '):
+            if in_0a:
+                break
+            in_0a = line.startswith('Node 0x0a ')
+            continue
+        if not in_0a:
+            continue
+        m_conv = re.search(r'Converter:\s*stream=(\d+)', line)
+        if m_conv:
+            stream = int(m_conv.group(1))
+        m_pwr = re.search(r'Power:\s*setting=(\S+),\s*actual=(\S+)', line)
+        if m_pwr:
+            actual_power = m_pwr.group(2)
+    if stream is None and actual_power is None:
+        return None
+    return {'stream': stream, 'actual_power': actual_power}
+
+
+def is_cs4208_speaker_wedged(pcm_status_text, codec_text, raw_active_port):
+    """Return True when ALSA pcm0p is RUNNING on speakers while Node 0x0a is D3 or stream=0.
+
+    This happens after S3 suspend/resume when a playback stream stayed open
+    across sleep: cs_4208_resume()'s cs_init()/snd_hda_regmap_sync() drops
+    converter 0x0a back to D3/stream=0, and PipeWire resumes DMA without
+    closing/reopening pcm0p (so play_a1534() never re-runs).
+    """
+    if raw_active_port != 'analog-output-speaker':
+        return False
+    if 'state: RUNNING' not in pcm_status_text:
+        return False
+    node = parse_cs4208_speaker_converter(codec_text)
+    if node is None:
+        return False
+    return node.get('stream') == 0 or node.get('actual_power') != 'D0'
+
+
+def read_cs4208_speaker_health(raw_active_port=None):
+    """Inspect live /proc/asound CS4208 speaker state."""
+    if raw_active_port is None:
+        _, _, raw_active_port = get_audio_routing_state()
+    try:
+        pcm_text = PCM_STATUS_PATH.read_text(encoding='utf-8', errors='replace')
+        codec_text = CODEC_PATH.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return {'available': False, 'wedged': False, 'node_0a': None}
+    node = parse_cs4208_speaker_converter(codec_text)
+    wedged = is_cs4208_speaker_wedged(pcm_text, codec_text, raw_active_port)
+    return {
+        'available': node is not None,
+        'pcm_running': 'state: RUNNING' in pcm_text,
+        'wedged': wedged,
+        'node_0a': node,
+    }
+
+
+def find_asymmetric_dsp_links(pw_objects=None):
+    """Detect PipeWire 1.0.x bug where one stereo DSP->ALSA link is active while its sibling is paused."""
+    if pw_objects is None:
+        pw_objects = pw_dump_objects()
+    nodes = {}
+    ports = {}
+    for obj in pw_objects:
+        otype = obj.get('type')
+        props = obj.get('info', {}).get('props', {})
+        if otype == 'PipeWire:Interface:Node':
+            nodes[obj.get('id')] = props.get('node.name')
+        elif otype == 'PipeWire:Interface:Port':
+            ports[obj.get('id')] = props.get('port.name')
+
+    dsp_links = []
+    for obj in pw_objects:
+        if obj.get('type') != 'PipeWire:Interface:Link':
+            continue
+        info = obj.get('info', {})
+        out_name = nodes.get(info.get('output-node-id'))
+        in_name = nodes.get(info.get('input-node-id'))
+        if out_name == 'mintbook_acoustics_playback' and in_name == RAW_SINK:
+            dsp_links.append({
+                'id': obj.get('id'),
+                'state': info.get('state'),
+                'out_port': ports.get(info.get('output-port-id')),
+                'in_port': ports.get(info.get('input-port-id')),
+            })
+
+    has_active = any(lk['state'] == 'active' for lk in dsp_links)
+    paused = [lk for lk in dsp_links if lk['state'] == 'paused']
+    return paused if (has_active and paused) else []
+
+
+def restart_filter_chain_preserving_volume(home=None):
+    """Restart filter-chain.service cleanly while preserving DSP sink volume & mute."""
+    vol = get_sink_volume_pct(DSP_SINK)
+    muted = get_sink_mute(DSP_SINK)
+    subprocess.run(['systemctl', '--user', 'restart', 'filter-chain.service'], check=False, timeout=5)
+    for _ in range(15):
+        if find_dsp_node_id() is not None:
+            break
+        time.sleep(0.2)
+    if vol is not None:
+        subprocess.run(['pactl', 'set-sink-volume', DSP_SINK, f'{vol}%'], check=False, timeout=3)
+    subprocess.run(['pactl', 'set-sink-mute', DSP_SINK, '1' if muted else '0'], check=False, timeout=3)
+    cfg = load_config(home)
+    push_live_params(cfg)
+    reconcile_routing(home)
+
+
+def recover_cs4208_speakers(force=False, raw_active_port=None, pause_sec=0.25, home=None):
+    """Recover wedged CS4208 Node 0x0a and/or asymmetric paused DSP stereo links."""
+    recovered = False
+    health = read_cs4208_speaker_health(raw_active_port=raw_active_port)
+    if force or health.get('wedged'):
+        subprocess.run(['pactl', 'suspend-sink', RAW_SINK, '1'], check=False, timeout=3)
+        time.sleep(pause_sec)
+        subprocess.run(['pactl', 'suspend-sink', RAW_SINK, '0'], check=False, timeout=3)
+        time.sleep(0.35)
+        recovered = True
+
+    # PipeWire 1.0.5 filter-chain with node.passive=true can leave output_FR->playback_FR
+    # stuck in 'paused' after the downstream ALSA sink suspends & resumes.
+    if find_asymmetric_dsp_links():
+        restart_filter_chain_preserving_volume(home=home)
+        recovered = True
+
+    return recovered
+
+
+def _sleep_resume_monitor(stop_event, home=None, active_procs=None):
+    """Event-driven systemd-logind PrepareForSleep(false) listener (0.0% idle CPU)."""
+    gdbus = shutil.which('gdbus')
+    if not gdbus:
+        return
+    while not stop_event.is_set():
+        proc = subprocess.Popen(
+            [
+                gdbus, 'monitor', '--system',
+                '--dest', 'org.freedesktop.login1',
+                '--object-path', '/org/freedesktop/login1',
+            ],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        if active_procs is not None:
+            active_procs.append(proc)
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if stop_event.is_set():
+                    break
+                if 'PrepareForSleep' in line and 'false' in line.lower():
+                    # Check across brief post-wake intervals as WirePlumber resumes streams
+                    for delay in (0.4, 1.0, 1.5):
+                        if stop_event.wait(delay):
+                            break
+                        if recover_cs4208_speakers(home=home):
+                            print(
+                                '[acoustics-watch] S3 resume: recovered CS4208 speakers & stereo links',
+                                flush=True,
+                            )
+                            break
+        finally:
+            if active_procs is not None and proc in active_procs:
+                active_procs.remove(proc)
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if not stop_event.is_set():
+            stop_event.wait(2.0)
+
+
 def watch_loop(home=None):
-    """Event-driven PipeWire/PulseAudio watcher (0.0% idle CPU)."""
-    stop = False
+    """Event-driven PipeWire/PulseAudio + S3 resume watcher (0.0% idle CPU)."""
+    stop_event = threading.Event()
+    active_procs = []
 
     def _handle(_sig, _frame):
-        nonlocal stop
-        stop = True
+        stop_event.set()
+        for p in list(active_procs):
+            try:
+                p.terminate()
+            except OSError:
+                pass
 
     signal.signal(signal.SIGTERM, _handle)
     signal.signal(signal.SIGINT, _handle)
@@ -376,29 +567,48 @@ def watch_loop(home=None):
     cfg = load_config(home)
     push_live_params(cfg)
     reconcile_routing(home)
+    if recover_cs4208_speakers(home=home):
+        print('[acoustics-watch] startup: recovered CS4208 speakers / stereo links', flush=True)
 
-    while not stop:
+    resume_thread = threading.Thread(
+        target=_sleep_resume_monitor, args=(stop_event, home, active_procs), daemon=True,
+    )
+    resume_thread.start()
+
+    last_link_heal = 0.0
+    while not stop_event.is_set():
         proc = subprocess.Popen(
             ['pactl', 'subscribe'],
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
         )
+        active_procs.append(proc)
         try:
             assert proc.stdout is not None
             for line in proc.stdout:
-                if stop:
+                if stop_event.is_set():
                     break
                 if "'change' on sink" in line or "'new' on sink" in line or "'change' on card" in line:
                     cfg = load_config(home)
                     push_live_params(cfg)
                     reconcile_routing(home)
+                    now = time.monotonic()
+                    if now - last_link_heal >= 3.0 and find_asymmetric_dsp_links():
+                        last_link_heal = now
+                        print(
+                            '[acoustics-watch] detected paused stereo channel link; restarting filter-chain',
+                            flush=True,
+                        )
+                        restart_filter_chain_preserving_volume(home=home)
         finally:
+            if proc in active_procs:
+                active_procs.remove(proc)
             proc.terminate()
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:
                 proc.kill()
-        if not stop:
-            time.sleep(2.0)
+        if not stop_event.is_set():
+            stop_event.wait(2.0)
 
 
 def link_force(src, dst):
@@ -517,10 +727,13 @@ def tune(bass=None, width=None, warmth=None, home=None, enable_live=True):
 def status_data(home=None):
     p = paths(home)
     cfg = load_config(home)
-    node_id = find_dsp_node_id()
+    pw_objs = pw_dump_objects()
+    node_id = find_dsp_node_id(pw_objs)
+    paused_links = find_asymmetric_dsp_links(pw_objs)
     cur_sink, sinks, port = get_audio_routing_state()
     prof_key = cfg['profile']
     _, prof_label, prof_desc = PROFILES[prof_key]
+    dac_health = read_cs4208_speaker_health(raw_active_port=port)
     return {
         'installed': p['so'].exists() and p['pw_conf'].exists(),
         'node_id': node_id,
@@ -534,6 +747,9 @@ def status_data(home=None):
         'bass': cfg['bass'],
         'width': cfg['width'],
         'warmth': cfg['warmth'],
+        'speaker_dac': dac_health,
+        'stereo_links_ok': len(paused_links) == 0,
+        'paused_dsp_links': paused_links,
     }
 
 
@@ -543,7 +759,10 @@ def main(argv=None):
 
     sub.add_parser('install', help='Compile DSP plugin, configure PipeWire, and start watcher')
     sub.add_parser('uninstall', help='Remove DSP plugin, PipeWire config, and watcher')
-    sub.add_parser('watch', help='Run event-driven headphone/external-sink auto-bypass watcher')
+    sub.add_parser('watch', help='Run event-driven headphone/S3-resume auto-recovery watcher')
+
+    sp_rec = sub.add_parser('recover', help='Detect and recover wedged CS4208 Node 0x0a or paused stereo links')
+    sp_rec.add_argument('--force', action='store_true', help='Cycle ALSA sink unconditionally')
 
     sp_prof = sub.add_parser('profile', help='Switch acoustic profile live (zero dropout)')
     sp_prof.add_argument('name', help='balanced | voice | night | bypass')
@@ -563,6 +782,22 @@ def main(argv=None):
         uninstall()
     elif args.cmd == 'watch':
         watch_loop()
+    elif args.cmd == 'recover':
+        cycled = recover_cs4208_speakers(force=args.force)
+        health = read_cs4208_speaker_health()
+        stereo_ok = len(find_asymmetric_dsp_links()) == 0
+        n = health.get('node_0a') or {}
+        if cycled:
+            print(
+                f"Recovered CS4208 speakers (Node 0x0a: power={n.get('actual_power')}, "
+                f"stream={n.get('stream')}, stereo_links={'OK' if stereo_ok else 'DEGRADED'})"
+            )
+        else:
+            print(
+                f"CS4208 speakers healthy (Node 0x0a: power={n.get('actual_power')}, "
+                f"stream={n.get('stream')}, pcm_running={health.get('pcm_running')}, "
+                f"stereo_links={'OK' if stereo_ok else 'DEGRADED'})"
+            )
     elif args.cmd == 'profile':
         set_profile(args.name)
     elif args.cmd == 'tune':
@@ -573,11 +808,27 @@ def main(argv=None):
             print(json.dumps(st, indent=2))
         else:
             state = 'ACTIVE' if st['active'] else ('HEADPHONE BYPASS' if st['bypassed_for_port'] else 'INACTIVE')
+            dac = st.get('speaker_dac') or {}
+            node = dac.get('node_0a') or {}
+            dac_desc = (
+                'WEDGED (run: macbook10-1/bin/acoustics recover)'
+                if dac.get('wedged')
+                else f"OK (power={node.get('actual_power', '?')}, stream={node.get('stream', '?')})"
+                if dac.get('available')
+                else 'n/a'
+            )
+            link_desc = (
+                'OK (FL+FR symmetric)'
+                if st.get('stereo_links_ok', True)
+                else 'DEGRADED (paused stereo channel — run: macbook10-1/bin/acoustics recover)'
+            )
             print(f"Mintbook Acoustics : {state}")
             print(f"  Profile          : {st['profile_label']} ({st['profile']})")
             print(f"  Tuning           : bass={st['bass']:.2f} · width={st['width']:.2f} · warmth={st['warmth']:+.1f} dB")
             print(f"  PipeWire node    : {st['node_id'] or 'not loaded'} ({DSP_SINK})")
             print(f"  Default sink     : {st['default_sink']} (CS4208 port: {st['active_port']})")
+            print(f"  CS4208 DAC 0x0a  : {dac_desc}")
+            print(f"  Stereo links     : {link_desc}")
     return 0
 
 

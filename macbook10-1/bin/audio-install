@@ -35,28 +35,35 @@ CACHE_DIR="/var/cache/macbook12-audio-driver"
 WP_SRC="$ROOT_DIR/config/wireplumber/51-macbook-cs4208-softvol.lua"
 WP_DST="/etc/wireplumber/main.lua.d/51-macbook-cs4208-softvol.lua"
 S3_PATCH="$ROOT_DIR/config/audio/cs4208-s3-snapshot-resume.patch"
+S3_ACTIVE_PATCH="$ROOT_DIR/config/audio/cs4208-s3-active-stream-resume.patch"
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: run as root (sudo or pkexec)." >&2
   exit 1
 fi
 
-apply_s3_snapshot_patch() {
-  if [ ! -f "$S3_PATCH" ]; then
-    echo "ERROR: missing $S3_PATCH" >&2
+apply_driver_patch() {
+  local patch_file="$1" label="$2"
+  if [ ! -f "$patch_file" ]; then
+    echo "ERROR: missing $patch_file" >&2
     exit 1
   fi
-  if patch -d "$DRIVER_DIR" -p1 --silent --dry-run -R -i "$S3_PATCH" >/dev/null 2>&1; then
-    echo "==> CS4208 S3 snapshot/resume patch already applied in $DRIVER_DIR"
+  if patch -d "$DRIVER_DIR" -p1 --silent --dry-run -R -i "$patch_file" >/dev/null 2>&1; then
+    echo "==> ${label} already applied in $DRIVER_DIR"
     return 0
   fi
-  if patch -d "$DRIVER_DIR" -p1 --silent --dry-run -N -i "$S3_PATCH" >/dev/null 2>&1; then
-    echo "==> Applying CS4208 S3 firmware snapshot/resume patch"
-    patch -d "$DRIVER_DIR" -p1 -N -i "$S3_PATCH"
+  if patch -d "$DRIVER_DIR" -p1 --silent --dry-run -N -i "$patch_file" >/dev/null 2>&1; then
+    echo "==> Applying ${label}"
+    patch -d "$DRIVER_DIR" -p1 -N -i "$patch_file"
     return 0
   fi
-  echo "ERROR: $S3_PATCH does not apply cleanly to $DRIVER_DIR" >&2
+  echo "ERROR: $patch_file does not apply cleanly to $DRIVER_DIR" >&2
   exit 1
+}
+
+apply_s3_snapshot_patch() {
+  apply_driver_patch "$S3_PATCH" "CS4208 S3 firmware snapshot/resume patch"
+  apply_driver_patch "$S3_ACTIVE_PATCH" "CS4208 S3 active-stream speaker resume patch"
 }
 
 stage_ubuntu_hwe_from_launchpad() {

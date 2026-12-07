@@ -640,6 +640,71 @@ class AcousticsTests(unittest.TestCase):
             self.assertFalse(p['so'].exists())
             self.assertFalse(p['pw_conf'].exists())
 
+    def test_cs4208_s3_wedged_detection_and_asymmetric_stereo_links(self):
+        codec_wedged = (
+            "Node 0x0a [Audio Output] wcaps 0x46631: 8-Channels Digital Stripe\n"
+            "  Converter: stream=0, channel=0\n"
+            "  Power states:  D0 D3 EPSS\n"
+            "  Power: setting=D3, actual=D3\n"
+            "Node 0x0b [Audio Output] wcaps 0x46631\n"
+        )
+        codec_ok = (
+            "Node 0x0a [Audio Output] wcaps 0x46631: 8-Channels Digital Stripe\n"
+            "  Converter: stream=1, channel=0\n"
+            "  Power states:  D0 D3 EPSS\n"
+            "  Power: setting=D0, actual=D0\n"
+            "Node 0x0b [Audio Output] wcaps 0x46631\n"
+        )
+        self.assertEqual(
+            self.mod.parse_cs4208_speaker_converter(codec_wedged),
+            {'stream': 0, 'actual_power': 'D3'},
+        )
+        self.assertEqual(
+            self.mod.parse_cs4208_speaker_converter(codec_ok),
+            {'stream': 1, 'actual_power': 'D0'},
+        )
+        self.assertTrue(
+            self.mod.is_cs4208_speaker_wedged('state: RUNNING\n', codec_wedged, 'analog-output-speaker')
+        )
+        self.assertFalse(
+            self.mod.is_cs4208_speaker_wedged('state: RUNNING\n', codec_ok, 'analog-output-speaker')
+        )
+        self.assertFalse(
+            self.mod.is_cs4208_speaker_wedged('state: RUNNING\n', codec_wedged, 'analog-output-headphones')
+        )
+        self.assertFalse(
+            self.mod.is_cs4208_speaker_wedged('closed\n', codec_wedged, 'analog-output-speaker')
+        )
+
+        # Asymmetric PipeWire 1.0.5 stereo link bug: FL active, FR paused
+        pw_asymmetric = [
+            {'id': 83, 'type': 'PipeWire:Interface:Node', 'info': {'props': {'node.name': 'mintbook_acoustics_playback'}}},
+            {'id': 36, 'type': 'PipeWire:Interface:Node', 'info': {'props': {'node.name': self.mod.RAW_SINK}}},
+            {'id': 85, 'type': 'PipeWire:Interface:Port', 'info': {'props': {'port.name': 'output_FL'}}},
+            {'id': 84, 'type': 'PipeWire:Interface:Port', 'info': {'props': {'port.name': 'output_FR'}}},
+            {'id': 50, 'type': 'PipeWire:Interface:Port', 'info': {'props': {'port.name': 'playback_FL'}}},
+            {'id': 52, 'type': 'PipeWire:Interface:Port', 'info': {'props': {'port.name': 'playback_FR'}}},
+            {'id': 71, 'type': 'PipeWire:Interface:Link', 'info': {
+                'output-node-id': 83, 'output-port-id': 85, 'input-node-id': 36, 'input-port-id': 50, 'state': 'active',
+            }},
+            {'id': 75, 'type': 'PipeWire:Interface:Link', 'info': {
+                'output-node-id': 83, 'output-port-id': 84, 'input-node-id': 36, 'input-port-id': 52, 'state': 'paused',
+            }},
+        ]
+        asym = self.mod.find_asymmetric_dsp_links(pw_asymmetric)
+        self.assertEqual(len(asym), 1)
+        self.assertEqual(asym[0]['out_port'], 'output_FR')
+
+        # Healthy symmetric stereo links -> no alert
+        pw_asymmetric[-1]['info']['state'] = 'active'
+        self.assertEqual(self.mod.find_asymmetric_dsp_links(pw_asymmetric), [])
+
+        # Stacked CS4208 active-stream S3 kernel patch is shipped and wired into audio-install
+        patch_path = ROOT / 'config' / 'audio' / 'cs4208-s3-active-stream-resume.patch'
+        self.assertTrue(patch_path.exists())
+        audio_install_txt = (ROOT / 'bin' / 'audio-install').read_text(encoding='utf-8')
+        self.assertIn('cs4208-s3-active-stream-resume.patch', audio_install_txt)
+
 
 class SenseTests(unittest.TestCase):
     @classmethod
