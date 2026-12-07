@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""Mintbook Sense — Hardware ambient-light auto-brightness & smart keyboard backlight.
+
+Drives the MacBook10,1's real hardware sensors and backlights silently at full
+native resolution without root and without triggering Cinnamon OSD popups:
+
+  - Ambient Light Sensor : /sys/bus/iio/devices/iio:device0/in_illuminance_input
+                           (automatic fallback to Apple SMC `light`)
+  - Display Backlight    : backlight/acpi_video0 (0..90 steps via logind D-Bus)
+  - Keyboard Backlight   : leds/spi::kbd_backlight (0..255 steps via logind D-Bus)
+  - Input Idle Detection : X11 MIT-SCREEN-SAVER (libXss via ctypes, zero forks)
+
+Key behaviors:
+  1. Perceptual Weber-Fechner auto-brightness with asymmetric EMA smoothing and
+     personal-bias learning: respects your current brightness on startup and
+     learns every F1/F2 adjustment as your personal offset (never fights you).
+  2. Adaptive keyboard backlight: fades off in bright rooms (>=45 lux), glows
+     softly in dim rooms (<30 lux), fades out smoothly after 25s of typing idle,
+     and wakes smoothly the moment you touch a key or trackpad.
+
+Usage:
+  macbook10-1/bin/sense install
+  macbook10-1/bin/sense status [--json]
+  macbook10-1/bin/sense toggle-display | toggle-keyboard | pause | resume
+  macbook10-1/bin/sense reset-bias
+  macbook10-1/bin/sense daemon
+  macbook10-1/bin/sense uninstall
+"""
+import argparse
+import ctypes
+import ctypes.util
+import json
+import math
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import time
+
+ALS_IIO_PATH = Path('/sys/bus/iio/devices/iio:device0/in_illuminance_input')
+ALS_SMC_PATH = Path('/sys/devices/platform/applesmc.768/light')
+BL_DIR = Path('/sys/class/backlight/acpi_video0')
+KBD_DIR = Path('/sys/class/leds/spi::kbd_backlight')
+SERVICE_NAME = 'macbook10-1-sense.service'
+
+
+def paths(home=None):
+    base = Path(home) if home else Path.home()
+    return {
+        'config': base / '.config/mintbook/sense.json',
+        'state': base / '.local/state/mintbook/sense-state.json',
+        'bin': base / '.local/bin/macbook10-1-sense',
+        'units': base / '.config/systemd/user',
+    }
+
+
+def default_config():
+    return {
+        'enabled': True,
+        'auto_display': True,
+        'auto_keyboard': True,
+        'kbd_idle_seconds': 25,
+        'kbd_day_off_lux': 45.0,
+        'kbd_night_on_lux': 30.0,
+        'min_display_pct': 6.0,
+        'max_display_pct': 100.0,
+    }
+
+
+def load_config(home=None):
+    cfg = default_config()
+    p = paths(home)['config']
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def save_config(cfg, home=None):
+    p = paths(home)['config']
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
+
+
+def load_state(home=None):
+    p = paths(home)['state']
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+    return {}
+
+
+def save_state(state, home=None):
+    p = paths(home)['state']
+    p.parent.mkdir(parents=True, exist_ok=True)
+    tmp = p.with_suffix('.tmp')
+    tmp.write_text(json.dumps(state, indent=2) + '\n', encoding='utf-8')
+    os.replace(tmp, p)
+
+
+def read_int(path, default=None):
+    try:
+        return int(Path(path).read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        return default
+
+
+def read_lux(iio_path=ALS_IIO_PATH, smc_path=ALS_SMC_PATH):
+    """Read ambient illuminance in lux from acpi-als (fallback: applesmc)."""
+    val = read_int(iio_path)
+    if val is not None and val >= 0:
+        return float(val)
+    try:
+        raw = Path(smc_path).read_text(encoding='utf-8').strip()
+        m = re.match(r'\((\d+),\s*(\d+)\)', raw)
+        if m:
+            # Rough calibration from Apple SMC sensor count to lux
+            return float(int(m.group(1))) * 15.0
+    except OSError:
+        pass
+    return None
+
+
+def base_display_pct_for_lux(lux, min_pct=6.0, max_pct=100.0):
+    """Weber-Fechner perceptual brightness curve calibrated for MacBook10,1 Retina."""
+    lux = max(0.0, float(lux))
+    pct = 10.0 + 24.0 * math.log10(1.0 + lux / 2.5)
+    return max(min_pct, min(max_pct, pct))
+
+
+def target_display_raw(lux, bias_pct, max_raw=90, min_pct=6.0, max_pct=100.0):
+    base = base_display_pct_for_lux(lux, min_pct=min_pct, max_pct=max_pct)
+    pct = max(min_pct, min(max_pct, base + bias_pct))
+    raw = int(round((pct / 100.0) * max_raw))
+    min_raw = max(1, int(round((min_pct / 100.0) * max_raw)))
+    return max(min_raw, min(max_raw, raw))
+
+
+def target_kbd_raw(lux, idle_sec, prev_on, cfg, user_scale=1.0, max_raw=255):
+    """Compute target keyboard backlight (0..255) from ambient lux & typing idle."""
+    day_off = float(cfg.get('kbd_day_off_lux', 45.0))
+    night_on = float(cfg.get('kbd_night_on_lux', 30.0))
+    idle_limit = float(cfg.get('kbd_idle_seconds', 25.0))
+
+    if prev_on:
+        ambient_wants_on = lux < day_off
+    else:
+        ambient_wants_on = lux <= night_on
+
+    if not ambient_wants_on or idle_sec >= idle_limit:
+        return 0, ambient_wants_on
+
+    # In pitch dark (0 lux), keep glow soft (~24/255) so it doesn't cause glare;
+    # in dim twilight (5..30 lux), lift gently to ~60/255 for crisp keycap contrast.
+    frac = max(0.0, min(1.0, lux / max(1.0, day_off)))
+    base_raw = 24.0 + 44.0 * math.sqrt(frac)
+    scaled = int(round(base_raw * max(0.0, min(3.0, user_scale))))
+    return max(0, min(max_raw, scaled)), True
+
+
+def ema_log_lux(prev_log, cur_lux, alpha_up=0.28, alpha_down=0.09):
+    """Asymmetric EMA in log10(1 + lux) space: fast brighten, calm dim."""
+    cur_log = math.log10(1.0 + max(0.0, float(cur_lux)))
+    if prev_log is None:
+        return cur_log
+    alpha = alpha_up if cur_log > prev_log else alpha_down
+    return prev_log + alpha * (cur_log - prev_log)
+
+
+class X11IdleMonitor:
+    """Zero-fork X11 idle monitor using libXss XScreenSaverQueryInfo."""
+
+    class _XScreenSaverInfo(ctypes.Structure):
+        _fields_ = [
+            ('window', ctypes.c_ulong),
+            ('state', ctypes.c_int),
+            ('kind', ctypes.c_int),
+            ('til_or_since', ctypes.c_ulong),
+            ('idle', ctypes.c_ulong),
+            ('event_mask', ctypes.c_ulong),
+        ]
+
+    def __init__(self):
+        self._x11 = None
+        self._xss = None
+        self._dpy = None
+        self._info = None
+        self._root = None
+        self._init_x11()
+
+    def _init_x11(self):
+        try:
+            x11_p = ctypes.util.find_library('X11')
+            xss_p = ctypes.util.find_library('Xss')
+            if not x11_p or not xss_p:
+                return
+            self._x11 = ctypes.cdll.LoadLibrary(x11_p)
+            self._xss = ctypes.cdll.LoadLibrary(xss_p)
+            self._x11.XOpenDisplay.restype = ctypes.c_void_p
+            self._x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            self._x11.XDefaultRootWindow.restype = ctypes.c_ulong
+            self._x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+            self._x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            self._xss.XScreenSaverAllocInfo.restype = ctypes.POINTER(self._XScreenSaverInfo)
+            self._xss.XScreenSaverQueryInfo.argtypes = [
+                ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(self._XScreenSaverInfo),
+            ]
+            dpy_name = os.environ.get('DISPLAY', ':0').encode('utf-8')
+            self._dpy = self._x11.XOpenDisplay(dpy_name)
+            if self._dpy:
+                self._root = self._x11.XDefaultRootWindow(self._dpy)
+                self._info = self._xss.XScreenSaverAllocInfo()
+        except Exception:
+            self._dpy = None
+
+    def idle_seconds(self):
+        if not self._dpy or not self._info:
+            self._init_x11()
+            if not self._dpy or not self._info:
+                return 0.0
+        try:
+            self._xss.XScreenSaverQueryInfo(self._dpy, self._root, self._info)
+            return float(self._info.contents.idle) / 1000.0
+        except Exception:
+            return 0.0
+
+    def close(self):
+        if self._x11 and self._dpy:
+            try:
+                self._x11.XCloseDisplay(self._dpy)
+            except Exception:
+                pass
+            self._dpy = None
+
+
+class LogindBacklight:
+    """Silent, rootless, full-resolution backlight controller via systemd-logind D-Bus."""
+
+    def __init__(self):
+        self._proxy = None
+        self._GLib = None
+        self._connect()
+
+    def _connect(self):
+        try:
+            from gi.repository import Gio, GLib
+            bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+            self._proxy = Gio.DBusProxy.new_sync(
+                bus, Gio.DBusProxyFlags.NONE, None,
+                'org.freedesktop.login1',
+                '/org/freedesktop/login1/session/auto',
+                'org.freedesktop.login1.Session',
+                None,
+            )
+            self._GLib = GLib
+        except Exception:
+            self._proxy = None
+
+    def set_brightness(self, subsystem, device, value):
+        value = int(max(0, value))
+        if self._proxy is None:
+            self._connect()
+        if self._proxy is not None:
+            try:
+                args = self._GLib.Variant('(ssu)', (subsystem, device, value))
+                self._proxy.call_sync('SetBrightness', args, 0, 1500, None)
+                return True
+            except Exception:
+                self._proxy = None
+        # Fallback to gdbus CLI if Gio proxy re-auths
+        res = subprocess.run(
+            [
+                'gdbus', 'call', '--system',
+                '--dest', 'org.freedesktop.login1',
+                '--object-path', '/org/freedesktop/login1/session/auto',
+                '--method', 'org.freedesktop.login1.Session.SetBrightness',
+                subsystem, device, str(value),
+            ],
+            capture_output=True, text=True, timeout=2,
+        )
+        return res.returncode == 0
+
+
+def ramp_brightness(controller, subsystem, device, start, end, step_ms=28, max_steps=18):
+    """Smoothly glide a hardware backlight from start -> end."""
+    start, end = int(start), int(end)
+    if start == end:
+        return end
+    diff = end - start
+    steps = min(abs(diff), max_steps)
+    for idx in range(1, steps + 1):
+        # Smooth ease-out curve
+        t = idx / steps
+        eased = 1.0 - (1.0 - t) * (1.0 - t)
+        val = int(round(start + diff * eased))
+        controller.set_brightness(subsystem, device, val)
+        if idx < steps:
+            time.sleep(step_ms / 1000.0)
+    return end
+
+
+def run_daemon(home=None):
+    stop = False
+
+    def _sig(_s, _f):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _sig)
+    signal.signal(signal.SIGINT, _sig)
+
+    bl = LogindBacklight()
+    idle_mon = X11IdleMonitor()
+    max_disp = read_int(BL_DIR / 'max_brightness', 90) or 90
+    max_kbd = read_int(KBD_DIR / 'max_brightness', 255) or 255
+
+    state = load_state(home)
+    lux0 = read_lux()
+    cur_disp = read_int(BL_DIR / 'brightness')
+    cur_kbd = read_int(KBD_DIR / 'brightness', 0) or 0
+
+    # On first start, initialize bias from the user's current screen brightness so we
+    # NEVER flash-bang or darken their screen unexpectedly on install/boot.
+    if 'display_bias_pct' not in state and lux0 is not None and cur_disp is not None and cur_disp > 0:
+        cur_pct = (cur_disp / max_disp) * 100.0
+        base_pct = base_display_pct_for_lux(lux0)
+        state['display_bias_pct'] = round(max(-55.0, min(55.0, cur_pct - base_pct)), 2)
+        state['bias_anchor_lux'] = float(lux0)
+        save_state(state, home)
+
+    bias_pct = float(state.get('display_bias_pct', 0.0))
+    bias_anchor_lux = float(state.get('bias_anchor_lux', lux0 or 50.0))
+    kbd_user_scale = float(state.get('kbd_user_scale', 1.0))
+
+    last_written_disp = cur_disp
+    last_written_kbd = cur_kbd
+    smooth_log_lux = math.log10(1.0 + max(0.0, lux0)) if lux0 is not None else None
+    kbd_ambient_on = (lux0 is not None and lux0 < 30.0)
+    cfg_mtime = 0.0
+    cfg = load_config(home)
+    last_state_save = 0.0
+
+    try:
+        while not stop:
+            # Reload config hot when toggled via CLI/Spotlight
+            cfg_path = paths(home)['config']
+            try:
+                mt = cfg_path.stat().st_mtime
+                if mt != cfg_mtime:
+                    cfg_mtime = mt
+                    cfg = load_config(home)
+            except OSError:
+                pass
+
+            # Reload bias reset if state file was edited externally
+            st_path = paths(home)['state']
+            try:
+                if st_path.exists() and st_path.stat().st_mtime > last_state_save + 0.5:
+                    ext = load_state(home)
+                    if 'display_bias_pct' in ext:
+                        bias_pct = float(ext['display_bias_pct'])
+                    if 'kbd_user_scale' in ext:
+                        kbd_user_scale = float(ext['kbd_user_scale'])
+                    last_state_save = st_path.stat().st_mtime
+            except OSError:
+                pass
+
+            lux = read_lux()
+            idle_sec = idle_mon.idle_seconds()
+            cur_disp = read_int(BL_DIR / 'brightness')
+            cur_kbd = read_int(KBD_DIR / 'brightness')
+
+            if not cfg.get('enabled', True) or lux is None:
+                time.sleep(1.5)
+                continue
+
+            # If display is turned off (DPMS/lock/lid), pause adjustments and nap cheaply
+            if cur_disp == 0:
+                time.sleep(2.0)
+                continue
+
+            smooth_log_lux = ema_log_lux(smooth_log_lux, lux)
+            eff_lux = max(0.0, (10.0 ** smooth_log_lux) - 1.0)
+
+            # --- 1. Display Auto-Brightness ---
+            if cfg.get('auto_display', True) and cur_disp is not None:
+                # Detect external manual adjustment (F1/F2 or Cinnamon power slider)
+                if last_written_disp is not None and abs(cur_disp - last_written_disp) >= 2:
+                    cur_pct = (cur_disp / max_disp) * 100.0
+                    base_pct = base_display_pct_for_lux(
+                        eff_lux,
+                        min_pct=float(cfg.get('min_display_pct', 6.0)),
+                        max_pct=float(cfg.get('max_display_pct', 100.0)),
+                    )
+                    bias_pct = round(max(-60.0, min(60.0, cur_pct - base_pct)), 2)
+                    bias_anchor_lux = eff_lux
+                    last_written_disp = cur_disp
+                else:
+                    # Gently decay strong bias if lighting environment changed drastically (>4x)
+                    if abs(bias_pct) > 3.0 and bias_anchor_lux >= 0:
+                        ratio = (eff_lux + 5.0) / (bias_anchor_lux + 5.0)
+                        if ratio > 4.0 or ratio < 0.25:
+                            bias_pct *= 0.85
+                            bias_anchor_lux = eff_lux
+
+                    want_disp = target_display_raw(
+                        eff_lux, bias_pct, max_raw=max_disp,
+                        min_pct=float(cfg.get('min_display_pct', 6.0)),
+                        max_pct=float(cfg.get('max_display_pct', 100.0)),
+                    )
+                    # Deadband hysteresis of 2 steps (~2.2%) prevents micro-hunting
+                    if abs(want_disp - cur_disp) >= 2:
+                        last_written_disp = ramp_brightness(
+                            bl, 'backlight', 'acpi_video0', cur_disp, want_disp,
+                            step_ms=30, max_steps=14,
+                        )
+                    else:
+                        last_written_disp = cur_disp
+
+            # --- 2. Intelligent Ambient + Activity Keyboard Backlight ---
+            if cfg.get('auto_keyboard', True) and cur_kbd is not None:
+                # Detect manual F5/F6 override while keyboard is active
+                if last_written_kbd is not None and abs(cur_kbd - last_written_kbd) >= 4 and idle_sec < 5.0:
+                    if cur_kbd == 0:
+                        kbd_user_scale = 0.0
+                    else:
+                        ref, _ = target_kbd_raw(eff_lux, 0.0, True, cfg, user_scale=1.0, max_raw=max_kbd)
+                        if ref > 0:
+                            kbd_user_scale = round(max(0.25, min(3.0, cur_kbd / ref)), 2)
+                    last_written_kbd = cur_kbd
+                else:
+                    want_kbd, kbd_ambient_on = target_kbd_raw(
+                        eff_lux, idle_sec, kbd_ambient_on, cfg,
+                        user_scale=kbd_user_scale, max_raw=max_kbd,
+                    )
+                    if abs(want_kbd - cur_kbd) >= 3:
+                        step_ms = 40 if want_kbd < cur_kbd else 18
+                        last_written_kbd = ramp_brightness(
+                            bl, 'leds', 'spi::kbd_backlight', cur_kbd, want_kbd,
+                            step_ms=step_ms, max_steps=16,
+                        )
+                    else:
+                        last_written_kbd = cur_kbd
+
+            # Persist telemetry snapshot periodically (every 8s or on bias change)
+            now = time.time()
+            if now - last_state_save >= 8.0:
+                save_state({
+                    'lux': round(lux, 1),
+                    'smooth_lux': round(eff_lux, 1),
+                    'display_raw': last_written_disp,
+                    'display_max': max_disp,
+                    'display_pct': round((last_written_disp or 0) * 100.0 / max_disp, 1),
+                    'display_bias_pct': round(bias_pct, 1),
+                    'bias_anchor_lux': round(bias_anchor_lux, 1),
+                    'kbd_raw': last_written_kbd,
+                    'kbd_max': max_kbd,
+                    'kbd_user_scale': round(kbd_user_scale, 2),
+                    'idle_sec': round(idle_sec, 1),
+                    'updated_at': round(now, 1),
+                }, home)
+                last_state_save = now
+
+            # Adaptive poll cadence: snappier when typing/awake, lazy when idle
+            time.sleep(0.5 if (kbd_ambient_on and idle_sec < 30.0) else 1.2)
+    finally:
+        idle_mon.close()
+
+
+def link_force(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def install(home=None, enable_live=True):
+    p = paths(home)
+    cfg = load_config(home)
+    cfg['enabled'] = True
+    save_config(cfg, home)
+    link_force(Path(__file__).resolve(), p['bin'])
+
+    p['units'].mkdir(parents=True, exist_ok=True)
+    unit = p['units'] / SERVICE_NAME
+    unit.write_text(
+        "[Unit]\n"
+        "Description=Mintbook Sense — hardware ALS auto-brightness & smart keyboard backlight\n"
+        "PartOf=graphical-session.target\n"
+        "After=graphical-session.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "Environment=DISPLAY=:0\n"
+        f"ExecStart={p['bin']} daemon\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n",
+        encoding='utf-8',
+    )
+
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        subprocess.run(['systemctl', '--user', 'enable', '--now', SERVICE_NAME], check=False)
+
+    print('Installed Mintbook Sense:')
+    print(f"  Service : {SERVICE_NAME}")
+    print(f"  Config  : {p['config']}")
+    print('  Features: perceptual auto-brightness (learns F1/F2 bias) + daylight/idle keyboard backlight')
+
+
+def uninstall(home=None, enable_live=True):
+    p = paths(home)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'disable', '--now', SERVICE_NAME], check=False)
+    for target in (p['bin'], p['units'] / SERVICE_NAME):
+        if target.exists() or target.is_symlink():
+            target.unlink()
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+    print('Uninstalled Mintbook Sense.')
+
+
+def status_data(home=None):
+    cfg = load_config(home)
+    st = load_state(home)
+    lux = read_lux()
+    cur_disp = read_int(BL_DIR / 'brightness')
+    max_disp = read_int(BL_DIR / 'max_brightness', 90) or 90
+    cur_kbd = read_int(KBD_DIR / 'brightness')
+    max_kbd = read_int(KBD_DIR / 'max_brightness', 255) or 255
+    try:
+        svc = subprocess.run(
+            ['systemctl', '--user', 'is-active', SERVICE_NAME],
+            capture_output=True, text=True, timeout=2,
+        ).stdout.strip()
+    except OSError:
+        svc = 'unknown'
+    return {
+        'service': svc,
+        'enabled': bool(cfg.get('enabled', True)),
+        'auto_display': bool(cfg.get('auto_display', True)),
+        'auto_keyboard': bool(cfg.get('auto_keyboard', True)),
+        'lux': lux,
+        'display_raw': cur_disp,
+        'display_max': max_disp,
+        'display_pct': round((cur_disp or 0) * 100.0 / max_disp, 1) if cur_disp is not None else None,
+        'display_bias_pct': st.get('display_bias_pct', 0.0),
+        'kbd_raw': cur_kbd,
+        'kbd_max': max_kbd,
+        'kbd_idle_seconds': cfg.get('kbd_idle_seconds', 25),
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='Mintbook Sense — hardware ambient light & keyboard backlight')
+    sub = ap.add_subparsers(dest='cmd')
+    sub.add_parser('install')
+    sub.add_parser('uninstall')
+    sub.add_parser('daemon')
+    sub.add_parser('pause')
+    sub.add_parser('resume')
+    sub.add_parser('toggle-display')
+    sub.add_parser('toggle-keyboard')
+    sub.add_parser('reset-bias')
+    sp_st = sub.add_parser('status')
+    sp_st.add_argument('--json', action='store_true', dest='as_json')
+
+    args = ap.parse_args(argv)
+    if args.cmd == 'install':
+        install()
+    elif args.cmd == 'uninstall':
+        uninstall()
+    elif args.cmd == 'daemon':
+        run_daemon()
+    elif args.cmd == 'pause':
+        cfg = load_config()
+        cfg['enabled'] = False
+        save_config(cfg)
+        print('Mintbook Sense paused.')
+    elif args.cmd == 'resume':
+        cfg = load_config()
+        cfg['enabled'] = True
+        save_config(cfg)
+        print('Mintbook Sense resumed.')
+    elif args.cmd == 'toggle-display':
+        cfg = load_config()
+        cfg['auto_display'] = not cfg.get('auto_display', True)
+        save_config(cfg)
+        print(f"Auto-brightness -> {'ON' if cfg['auto_display'] else 'OFF'}")
+    elif args.cmd == 'toggle-keyboard':
+        cfg = load_config()
+        cfg['auto_keyboard'] = not cfg.get('auto_keyboard', True)
+        save_config(cfg)
+        print(f"Auto keyboard backlight -> {'ON' if cfg['auto_keyboard'] else 'OFF'}")
+    elif args.cmd == 'reset-bias':
+        st = load_state()
+        st['display_bias_pct'] = 0.0
+        st['kbd_user_scale'] = 1.0
+        save_state(st)
+        print('Reset personal brightness & keyboard backlight offsets to factory curve.')
+    else:
+        st = status_data()
+        if getattr(args, 'as_json', False):
+            print(json.dumps(st, indent=2))
+        else:
+            state = 'ACTIVE' if (st['service'] == 'active' and st['enabled']) else 'PAUSED/INACTIVE'
+            print(f"Mintbook Sense     : {state} (service={st['service']})")
+            print(f"  Ambient light    : {st['lux']} lux")
+            print(f"  Display          : {st['display_pct']}% ({st['display_raw']}/{st['display_max']}) · auto={'on' if st['auto_display'] else 'off'} · personal bias={st['display_bias_pct']:+.1f}%")
+            print(f"  Keyboard LEDs    : {st['kbd_raw']}/{st['kbd_max']} · auto={'on' if st['auto_keyboard'] else 'off'} · idle fade={st['kbd_idle_seconds']}s")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

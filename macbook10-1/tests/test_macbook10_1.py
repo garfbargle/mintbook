@@ -507,5 +507,226 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
         self.assertIn('SUBSYSTEM=="drm"', udev)
 
 
+class AcousticsTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('acoustics_mod', ROOT / 'bin' / 'acoustics')
+
+    def test_compile_and_verify_psychoacoustic_dsp_physics(self):
+        import ctypes
+        import math
+
+        with tempfile.TemporaryDirectory() as tmp:
+            so_path = self.mod.compile_plugin(Path(tmp) / 'libmintbook_acoustics.so')
+            self.assertTrue(so_path.exists())
+
+            lib = ctypes.CDLL(str(so_path))
+
+            class Desc(ctypes.Structure):
+                pass
+
+            INST = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.POINTER(Desc), ctypes.c_ulong)
+            CONN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_float))
+            ACT = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+            RUN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_ulong)
+            CLN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+            Desc._fields_ = [
+                ('UniqueID', ctypes.c_ulong), ('Label', ctypes.c_char_p), ('Properties', ctypes.c_int),
+                ('Name', ctypes.c_char_p), ('Maker', ctypes.c_char_p), ('Copyright', ctypes.c_char_p),
+                ('PortCount', ctypes.c_ulong), ('PortDescriptors', ctypes.c_void_p), ('PortNames', ctypes.c_void_p),
+                ('PortRangeHints', ctypes.c_void_p), ('ImplementationData', ctypes.c_void_p),
+                ('instantiate', INST), ('connect_port', CONN), ('activate', ACT), ('run', RUN),
+                ('run_adding', ctypes.c_void_p), ('set_run_adding_gain', ctypes.c_void_p),
+                ('deactivate', ctypes.c_void_p), ('cleanup', CLN),
+            ]
+            lib.ladspa_descriptor.argtypes = [ctypes.c_ulong]
+            lib.ladspa_descriptor.restype = ctypes.POINTER(Desc)
+            desc = lib.ladspa_descriptor(0)
+            d = desc.contents
+            self.assertEqual(d.Label, b'mintbook_acoustics')
+            self.assertEqual(d.PortCount, 8)
+
+            fs = 48000
+            n = 24000
+            h = d.instantiate(desc, fs)
+            d.activate(h)
+            in_l = (ctypes.c_float * n)()
+            in_r = (ctypes.c_float * n)()
+            out_l = (ctypes.c_float * n)()
+            out_r = (ctypes.c_float * n)()
+            p_prof = ctypes.c_float(0.0)
+            p_bass = ctypes.c_float(1.0)
+            p_width = ctypes.c_float(1.32)
+            p_warm = ctypes.c_float(0.0)
+            for idx, buf in enumerate((in_l, in_r, out_l, out_r)):
+                d.connect_port(h, idx, buf)
+            for idx, ctrl in enumerate((p_prof, p_bass, p_width, p_warm), 4):
+                d.connect_port(h, idx, ctypes.byref(ctrl))
+
+            def dft_amp(buf, freq, start=8000):
+                w = 2.0 * math.pi * freq / fs
+                sr = si = 0.0
+                for i in range(start, n):
+                    ang = w * (i - start)
+                    sr += buf[i] * math.cos(ang)
+                    si -= buf[i] * math.sin(ang)
+                return 2.0 * math.hypot(sr, si) / (n - start)
+
+            # 1. Subsonic 50 Hz excursion protection must attenuate >20 dB
+            for i in range(n):
+                v = 0.1 * math.sin(2 * math.pi * 50 * i / fs)
+                in_l[i] = in_r[i] = v
+            d.run(h, n)
+            att_50_db = 20.0 * math.log10(max(dft_amp(out_l, 50), 1e-9) / 0.1)
+            self.assertLess(att_50_db, -20.0)
+
+            # 2. Missing-fundamental synthesizer: 80 Hz input produces strong 160 Hz 2nd harmonic
+            d.activate(h)
+            for i in range(n):
+                v = 0.25 * math.sin(2 * math.pi * 80 * i / fs)
+                in_l[i] = in_r[i] = v
+            d.run(h, n)
+            a80 = dft_amp(out_l, 80)
+            a160 = dft_amp(out_l, 160)
+            self.assertGreater(a160, a80)
+
+            # 3. Brickwall limiter protects speakers under +6 dBFS overdrive
+            d.activate(h)
+            for i in range(n):
+                v = 2.0 * math.sin(2 * math.pi * 440 * i / fs)
+                in_l[i] = in_r[i] = v
+            d.run(h, n)
+            peak = max(max(abs(out_l[i]) for i in range(n)), max(abs(out_r[i]) for i in range(n)))
+            self.assertLessEqual(peak, 0.95)
+
+            # 4. Bypass mode is bit-exact after crossfade settles
+            p_prof.value = 3.0
+            d.run(h, n)
+            for i in range(n):
+                in_l[i] = 0.3 * math.sin(2 * math.pi * 333 * i / fs)
+                in_r[i] = -0.2 * math.cos(2 * math.pi * 777 * i / fs)
+            d.run(h, n)
+            err = max(max(abs(out_l[i] - in_l[i]) for i in range(n)), max(abs(out_r[i] - in_r[i]) for i in range(n)))
+            self.assertEqual(err, 0.0)
+            d.cleanup(h)
+
+    def test_auto_bypass_routing_policy_and_install_uninstall(self):
+        raw = self.mod.RAW_SINK
+        dsp = self.mod.DSP_SINK
+        # Headphones plugged in -> switch from DSP back to RAW
+        self.assertEqual(
+            self.mod.desired_default_sink(dsp, [raw, dsp], 'analog-output-headphones', True),
+            raw,
+        )
+        # Internal speakers active -> route RAW to DSP
+        self.assertEqual(
+            self.mod.desired_default_sink(raw, [raw, dsp], 'analog-output-speaker', True),
+            dsp,
+        )
+        # Never hijack external Bluetooth or HDMI sinks
+        self.assertIsNone(
+            self.mod.desired_default_sink('bluez_output.AA_BB', [raw, dsp, 'bluez_output.AA_BB'], 'analog-output-speaker', True),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.mod.install(home=tmp, enable_live=False)
+            p = self.mod.paths(tmp)
+            self.assertTrue(p['so'].exists())
+            self.assertTrue(p['pw_conf'].exists())
+            self.assertTrue((p['units'] / self.mod.WATCH_SERVICE).exists())
+            self.mod.set_profile('voice', home=tmp, enable_live=False)
+            self.assertEqual(self.mod.load_config(tmp)['profile'], 'voice')
+            self.mod.uninstall(home=tmp, enable_live=False)
+            self.assertFalse(p['so'].exists())
+            self.assertFalse(p['pw_conf'].exists())
+
+
+class SenseTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('sense_mod', ROOT / 'bin' / 'sense')
+
+    def test_perceptual_curve_ema_and_keyboard_hysteresis(self):
+        # Weber-Fechner curve is strictly monotonic with lux
+        p0 = self.mod.base_display_pct_for_lux(0)
+        p70 = self.mod.base_display_pct_for_lux(70)
+        p1000 = self.mod.base_display_pct_for_lux(1000)
+        self.assertLess(p0, p70)
+        self.assertLess(p70, p1000)
+
+        # Asymmetric EMA rises faster than it falls
+        start = self.mod.ema_log_lux(None, 50)
+        up = self.mod.ema_log_lux(start, 500) - start
+        down = start - self.mod.ema_log_lux(start, 5)
+        self.assertGreater(up, down)
+
+        # Keyboard backlight: off in daylight, on when dark & active, off when idle
+        cfg = self.mod.default_config()
+        raw_day, amb_day = self.mod.target_kbd_raw(70.0, 0.0, False, cfg)
+        self.assertEqual(raw_day, 0)
+        self.assertFalse(amb_day)
+
+        raw_dark, amb_dark = self.mod.target_kbd_raw(12.0, 2.0, False, cfg)
+        self.assertGreater(raw_dark, 20)
+        self.assertTrue(amb_dark)
+
+        raw_idle, _ = self.mod.target_kbd_raw(12.0, 30.0, True, cfg)
+        self.assertEqual(raw_idle, 0)
+
+        # Clean install & uninstall in temporary $HOME
+        with tempfile.TemporaryDirectory() as tmp:
+            self.mod.install(home=tmp, enable_live=False)
+            p = self.mod.paths(tmp)
+            self.assertTrue((p['units'] / self.mod.SERVICE_NAME).exists())
+            self.assertTrue(p['bin'].is_symlink())
+            self.mod.uninstall(home=tmp, enable_live=False)
+            self.assertFalse((p['units'] / self.mod.SERVICE_NAME).exists())
+
+
+class SpotlightTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_script('spotlight_mod', ROOT / 'bin' / 'spotlight')
+
+    def test_math_units_world_clock_and_ast_safety(self):
+        self.assertEqual(self.mod.evaluate_instant('24 * 60 * 7')[0], '= 10,080')
+        self.assertEqual(self.mod.evaluate_instant('2^10')[0], '= 1,024')
+        self.assertEqual(self.mod.evaluate_instant('15% of 400')[0], '60')
+        self.assertEqual(self.mod.evaluate_instant('72 f to c')[0], '22.22 °C')
+        self.assertEqual(self.mod.evaluate_instant('100 c in f')[0], '212 °F')
+        self.assertEqual(self.mod.evaluate_instant('16 gb to mib')[0], '15,258.7891 mib')
+        # World clock
+        import datetime as dt
+        ref = dt.datetime(2026, 12, 7, 12, 0, tzinfo=dt.timezone.utc)
+        res_t = self.mod.evaluate_instant('time tokyo', now_utc=ref)
+        self.assertIsNotNone(res_t)
+        self.assertIn('21:00', res_t[0])
+        # Reject unsafe code injection
+        self.assertIsNone(self.mod.evaluate_instant('__import__("os").system("id")'))
+
+    def test_ranking_clipboard_trigger_compile_and_install(self):
+        apps = [
+            {'id': 'app:firefox.desktop', 'kind': 'app', 'title': 'Firefox', 'subtitle': 'Web Browser', 'keywords': 'browser web'},
+            {'id': 'app:term.desktop', 'kind': 'app', 'title': 'Terminal', 'subtitle': 'Shell', 'keywords': 'bash console'},
+        ]
+        hw = self.mod.build_hardware_actions()
+        res_audio = self.mod.rank_results('audio', apps, [], hw, [], [], {})
+        self.assertTrue(any('Acoustics' in r['title'] for r in res_audio))
+
+        res_cb = self.mod.rank_results('cb hello', apps, [], hw, [], ['hello mintbook', 'other clip'], {})
+        self.assertEqual(len(res_cb), 1)
+        self.assertEqual(res_cb[0]['copy_text'], 'hello mintbook')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.mod.install(home=tmp, enable_live=False)
+            p = self.mod.paths(tmp)
+            self.assertTrue(p['trigger'].exists())
+            self.assertTrue(os.access(p['trigger'], os.X_OK))
+            self.assertTrue((p['units'] / self.mod.SERVICE_NAME).exists())
+            self.mod.uninstall(home=tmp, enable_live=False)
+            self.assertFalse(p['trigger'].exists())
+
+
 if __name__ == '__main__':
     unittest.main()
+

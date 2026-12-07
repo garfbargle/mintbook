@@ -137,6 +137,23 @@ def collect_checks():
         f'udev + boot service enabled{eld_note}' if hdmi_ok
         else 'not installed (run sudo macbook10-1/bin/hdmi-edid-fix --install)')
 
+    ac_so = os.path.exists(os.path.expanduser('~/.local/lib/ladspa/libmintbook_acoustics.so'))
+    ac_conf = os.path.exists(os.path.expanduser('~/.config/pipewire/filter-chain.conf.d/50-macbook10-1-acoustics.conf'))
+    _, ac_watch, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-acoustics-watch.service'])
+    rc_sinks, sinks_out, _ = run_cmd(['pactl', 'list', 'short', 'sinks'])
+    ac_loaded = rc_sinks == 0 and 'mintbook_acoustics_sink' in sinks_out
+    ac_prof = 'balanced'
+    ac_cfg = os.path.expanduser('~/.config/mintbook/acoustics.json')
+    if os.path.exists(ac_cfg):
+        try:
+            ac_prof = json.loads(read_text(ac_cfg)).get('profile', 'balanced')
+        except ValueError:
+            pass
+    ac_ok = ac_so and ac_conf and ac_loaded and ac_watch == 'active'
+    add('Audio', 'Mintbook Acoustics DSP', PASS if ac_ok else WARN,
+        f'PipeWire filter-chain active · profile={ac_prof} · auto-bypass watcher=on' if ac_ok
+        else 'not installed (run macbook10-1/bin/acoustics install)')
+
     # --- Camera ---
     fw_bin = os.path.exists('/lib/firmware/facetimehd/firmware.bin')
     fw_set = os.path.exists('/lib/firmware/facetimehd/1675_01XX.dat')
@@ -232,6 +249,22 @@ def collect_checks():
     add('Desktop', 'Sunrise/sunset theme', PASS if sun_active == 'active' else WARN,
         f'timer active · portal={cs_out.strip(chr(39))}' if sun_active == 'active'
         else 'run macbook10-1/bin/sun-theme install')
+
+    _, sense_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-sense.service'])
+    lux_txt = read_text('/sys/bus/iio/devices/iio:device0/in_illuminance_input')
+    kbd_txt = read_text('/sys/class/leds/spi::kbd_backlight/brightness')
+    sense_ok = sense_active == 'active' and lux_txt.isdigit()
+    add('Desktop', 'Mintbook Sense (ALS/Kbd)', PASS if sense_ok else WARN,
+        f'active · {lux_txt} lux · kbd={kbd_txt or "?"}/255' if sense_ok
+        else 'run macbook10-1/bin/sense install')
+
+    _, spot_active, _ = run_cmd(['systemctl', '--user', 'is-active', 'macbook10-1-spotlight.service'])
+    spot_trig = os.path.exists(os.path.expanduser('~/.local/bin/macbook10-1-spotlight-toggle'))
+    spot_sock = os.path.exists(os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/tmp'), 'mintbook-spotlight.sock'))
+    spot_ok = spot_active == 'active' and spot_trig and spot_sock and 'mintbook-spotlight' in cl_out
+    add('Desktop', 'Mintbook Spotlight (Cmd+Spc)', PASS if spot_ok else WARN,
+        'Cmd+Space · native C trigger (<2ms) · daemon listening' if spot_ok
+        else 'run macbook10-1/bin/spotlight install')
 
     # --- Memory / Zram & Thermals ---
     swaps = read_text('/proc/swaps')

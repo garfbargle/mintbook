@@ -1,0 +1,1724 @@
+#!/usr/bin/env python3
+"""Mintbook Spotlight — Instant Retina Glass Command Palette & Hardware Hub.
+
+Bound to Cmd+Space (<Super>space) via a sub-millisecond native C socket trigger
+(`macbook10-1-spotlight-toggle`), opening a pre-warmed GTK3 + PangoCairo Retina
+glass command palette in <15 ms on the fanless MacBook10,1.
+
+Unified offline providers:
+  - Open Windows     (jump across workspaces by app or window title)
+  - Applications     (XDG .desktop index with fuzzy matching + frecency)
+  - Math / Units /   (safe AST calculator, unit converter, world clock -> Enter copies)
+    World Clocks
+  - Hardware Hub     (Mintbook Acoustics DSP profiles, Mintbook Sense toggles,
+                      Light/Dark mode, Night Light, Power Profiles, Screenshots,
+                      Mintdrop, Audio Output switch, Lock, Suspend)
+  - Clipboard Ring   (in-RAM last 25 text clips via `cb` / `clip`)
+  - Recent Files     (~/.local/share/recently-used.xbel + Desktop/Downloads)
+  - Web / URL        (direct URLs or `?query` fallback)
+
+Usage:
+  macbook10-1/bin/spotlight install
+  macbook10-1/bin/spotlight uninstall
+  macbook10-1/bin/spotlight status
+  macbook10-1/bin/spotlight daemon
+  macbook10-1/bin/spotlight --toggle
+  macbook10-1/bin/spotlight --render-preview /tmp/preview.png --theme dark --query "audio"
+"""
+import argparse
+import ast
+import configparser
+import datetime as dt
+import glob
+import json
+import math
+import operator
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import xml.etree.ElementTree as ET
+from zoneinfo import ZoneInfo
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+TRIGGER_SRC = SCRIPT_DIR.parent / 'spotlight' / 'spotlight_trigger.c'
+
+SERVICE_NAME = 'macbook10-1-spotlight.service'
+KEYBIND_SCHEMA = 'org.cinnamon.desktop.keybindings'
+CUSTOM_SCHEMA = 'org.cinnamon.desktop.keybindings.custom-keybinding'
+CUSTOM_PREFIX = '/org/cinnamon/desktop/keybindings/custom-keybindings'
+CUSTOM_ID = 'mintbook-spotlight'
+BINDING = '<Super>space'
+
+LIGHT = {
+    'top': (244, 246, 250, 0.96),
+    'bottom': (228, 232, 238, 0.96),
+    'edge': (255, 255, 255, 0.85),
+    'rim': (45, 50, 60, 0.22),
+    'fg': (26, 30, 38),
+    'muted': (100, 108, 122),
+    'div': (40, 46, 56, 0.10),
+    'sel': (0, 122, 255, 0.92),
+    'sel_fg': (255, 255, 255),
+    'sel_sub': (232, 243, 255),
+    'hover': (0, 0, 0, 0.05),
+    'badge_bg': (0, 0, 0, 0.07),
+    'active_green': (36, 168, 72),
+    'footer_bg': (0, 0, 0, 0.035),
+    'accent': (0, 122, 255),
+}
+
+DARK = {
+    'top': (46, 50, 58, 0.96),
+    'bottom': (34, 37, 44, 0.96),
+    'edge': (255, 255, 255, 0.15),
+    'rim': (0, 0, 0, 0.55),
+    'fg': (244, 246, 250),
+    'muted': (158, 166, 180),
+    'div': (255, 255, 255, 0.09),
+    'sel': (10, 132, 255, 0.92),
+    'sel_fg': (255, 255, 255),
+    'sel_sub': (224, 238, 255),
+    'hover': (255, 255, 255, 0.07),
+    'badge_bg': (255, 255, 255, 0.11),
+    'active_green': (48, 209, 88),
+    'footer_bg': (0, 0, 0, 0.18),
+    'accent': (10, 132, 255),
+}
+
+WORLD_ZONES = {
+    'tokyo': ('Tokyo', 'Asia/Tokyo'),
+    'jst': ('Tokyo', 'Asia/Tokyo'),
+    'seoul': ('Seoul', 'Asia/Seoul'),
+    'singapore': ('Singapore', 'Asia/Singapore'),
+    'sydney': ('Sydney', 'Australia/Sydney'),
+    'london': ('London', 'Europe/London'),
+    'uk': ('London', 'Europe/London'),
+    'paris': ('Paris', 'Europe/Paris'),
+    'berlin': ('Berlin', 'Europe/Berlin'),
+    'cet': ('Berlin', 'Europe/Berlin'),
+    'nyc': ('New York', 'America/New_York'),
+    'ny': ('New York', 'America/New_York'),
+    'new york': ('New York', 'America/New_York'),
+    'est': ('New York', 'America/New_York'),
+    'chicago': ('Chicago', 'America/Chicago'),
+    'sf': ('San Francisco', 'America/Los_Angeles'),
+    'la': ('Los Angeles', 'America/Los_Angeles'),
+    'pst': ('San Francisco', 'America/Los_Angeles'),
+    'seattle': ('Seattle', 'America/Los_Angeles'),
+    'utc': ('UTC', 'UTC'),
+    'gmt': ('UTC', 'UTC'),
+}
+
+# Exact physical / binary unit conversion groups (to base unit)
+UNIT_GROUPS = {
+    'length': {
+        'mm': 0.001, 'cm': 0.01, 'm': 1.0, 'km': 1000.0,
+        'in': 0.0254, 'inch': 0.0254, 'inches': 0.0254,
+        'ft': 0.3048, 'feet': 0.3048, 'yd': 0.9144,
+        'mi': 1609.344, 'mile': 1609.344, 'miles': 1609.344,
+    },
+    'mass': {
+        'mg': 1e-6, 'g': 0.001, 'kg': 1.0,
+        'oz': 0.028349523125, 'lb': 0.45359237, 'lbs': 0.45359237,
+    },
+    'data': {
+        'b': 1.0, 'kb': 1e3, 'mb': 1e6, 'gb': 1e9, 'tb': 1e12,
+        'kib': 1024.0, 'mib': 1024.0 ** 2, 'gib': 1024.0 ** 3, 'tib': 1024.0 ** 4,
+    },
+    'volume': {
+        'ml': 0.001, 'l': 1.0, 'liter': 1.0, 'liters': 1.0,
+        'cup': 0.2365882365, 'oz_fl': 0.0295735295625, 'gal': 3.785411784,
+    },
+}
+
+SAFE_MATH_FUNCS = {
+    'abs': abs, 'round': round, 'sqrt': math.sqrt, 'sin': math.sin,
+    'cos': math.cos, 'tan': math.tan, 'log': math.log10, 'ln': math.log,
+    'log2': math.log2, 'exp': math.exp, 'floor': math.floor, 'ceil': math.ceil,
+    'pow': pow, 'min': min, 'max': max,
+}
+SAFE_MATH_CONSTS = {'pi': math.pi, 'e': math.e, 'tau': math.tau}
+SAFE_BIN_OPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+    ast.BitXor: operator.pow,  # users often type 2^10 in calculators
+}
+SAFE_UNARY_OPS = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+
+def paths(home=None):
+    base = Path(home) if home else Path.home()
+    return {
+        'bin': base / '.local/bin/macbook10-1-spotlight',
+        'trigger': base / '.local/bin/macbook10-1-spotlight-toggle',
+        'frecency': base / '.local/state/mintbook/spotlight-frecency.json',
+        'units': base / '.config/systemd/user',
+    }
+
+
+def socket_path():
+    rt = os.environ.get('XDG_RUNTIME_DIR')
+    if rt:
+        return os.path.join(rt, 'mintbook-spotlight.sock')
+    return f'/tmp/mintbook-spotlight-{os.getuid()}.sock'
+
+
+def _eval_ast(node):
+    if isinstance(node, ast.Expression):
+        return _eval_ast(node.body)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        k = node.id.lower()
+        if k in SAFE_MATH_CONSTS:
+            return SAFE_MATH_CONSTS[k]
+        raise ValueError('unknown symbol')
+    if isinstance(node, ast.UnaryOp) and type(node.op) in SAFE_UNARY_OPS:
+        return SAFE_UNARY_OPS[type(node.op)](_eval_ast(node.operand))
+    if isinstance(node, ast.BinOp) and type(node.op) in SAFE_BIN_OPS:
+        left = _eval_ast(node.left)
+        right = _eval_ast(node.right)
+        if isinstance(node.op, (ast.Pow, ast.BitXor)) and abs(right) > 1000:
+            raise ValueError('exponent too large')
+        return SAFE_BIN_OPS[type(node.op)](left, right)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+        fn = SAFE_MATH_FUNCS.get(node.func.id.lower())
+        if fn and not node.keywords and 1 <= len(node.args) <= 4:
+            return float(fn(*[_eval_ast(a) for a in node.args]))
+    raise ValueError('unsupported expression')
+
+
+def format_number(val):
+    if math.isnan(val) or math.isinf(val):
+        return None
+    if abs(val - round(val)) < 1e-9 and abs(val) < 1e15:
+        return f'{int(round(val)):,}'
+    if abs(val) >= 1000:
+        return f'{val:,.4f}'.rstrip('0').rstrip('.')
+    return f'{val:.6g}'
+
+
+def evaluate_instant(query, now_utc=None):
+    """Offline instant math, unit conversion, and world clock evaluator.
+
+    Returns (result_str, subtitle, copy_value) or None.
+    """
+    q = query.strip()
+    if not q:
+        return None
+    ql = q.lower()
+
+    # 1. World clock: "time nyc", "time london", "time utc"
+    m_time = re.match(r'^(?:time|clock)\s+(.+)$', ql)
+    if m_time:
+        city_q = m_time.group(1).strip()
+        for key, (label, tz_name) in WORLD_ZONES.items():
+            if city_q == key or key.startswith(city_q):
+                now = now_utc or dt.datetime.now(dt.timezone.utc)
+                local = now.astimezone(ZoneInfo(tz_name))
+                tstr = local.strftime('%H:%M')
+                dstr = local.strftime('%a %b %d · %Z (UTC%z)')
+                return f'{label}  {tstr}', dstr, f'{label} {tstr} {local.strftime("%Z")}'
+
+    # 2. Temperature conversion: "72 f to c", "22c in f"
+    m_temp = re.match(r'^(-?\d+(?:\.\d+)?)\s*°?\s*([cfk])\s+(?:to|in)\s+°?\s*([cfk])$', ql)
+    if m_temp:
+        v = float(m_temp.group(1))
+        src, dst = m_temp.group(2), m_temp.group(3)
+        if src == 'f':
+            c = (v - 32.0) * 5.0 / 9.0
+        elif src == 'k':
+            c = v - 273.15
+        else:
+            c = v
+        if dst == 'f':
+            out = c * 9.0 / 5.0 + 32.0
+            unit = '°F'
+        elif dst == 'k':
+            out = c + 273.15
+            unit = 'K'
+        else:
+            out = c
+            unit = '°C'
+        res = f'{out:.2f}'.rstrip('0').rstrip('.')
+        return f'{res} {unit}', f'{q} · Enter to copy', f'{res} {unit}'
+
+    # 3. Physical / binary unit conversion: "5 km to mi", "16 gb to gib"
+    m_unit = re.match(r'^(-?\d+(?:\.\d+)?)\s*([a-z]+)\s+(?:to|in)\s+([a-z]+)$', ql)
+    if m_unit:
+        v = float(m_unit.group(1))
+        u1, u2 = m_unit.group(2), m_unit.group(3)
+        for group in UNIT_GROUPS.values():
+            if u1 in group and u2 in group:
+                out = v * group[u1] / group[u2]
+                res = format_number(out)
+                if res is not None:
+                    return f'{res} {u2}', f'{q} · Enter to copy', f'{res} {u2}'
+
+    # 4. Percentage shorthand: "15% of 4800"
+    m_pct = re.match(r'^(-?\d+(?:\.\d+)?)\s*%\s+of\s+(-?\d+(?:\.\d+)?)$', ql)
+    if m_pct:
+        out = (float(m_pct.group(1)) / 100.0) * float(m_pct.group(2))
+        res = format_number(out)
+        if res is not None:
+            return res, f'{q} · Enter to copy', res.replace(',', '')
+
+    # 5. Safe AST math expression (require an operator or function call so plain numbers don't spam)
+    expr = q.lstrip('=').strip()
+    if re.search(r'[+\-*/^%()]', expr) and re.fullmatch(r'[0-9a-zA-Z_+\-*/^%().\s,]+', expr):
+        try:
+            tree = ast.parse(expr, mode='eval')
+            val = _eval_ast(tree)
+            res = format_number(val)
+            if res is not None:
+                return f'= {res}', f'Calculator · Enter to copy', res.replace(',', '')
+        except Exception:
+            pass
+    return None
+
+
+def fuzzy_score(query, text, keywords=''):
+    """Fast, human-intuitive fuzzy score (higher = better, <=0 = no match)."""
+    q = query.strip().lower()
+    if not q:
+        return 1
+    hay = text.lower()
+    if hay == q:
+        return 1000
+    if hay.startswith(q):
+        return 820 - min(80, len(hay) - len(q))
+    idx = hay.find(q)
+    if idx >= 0:
+        # Word-boundary bonus
+        boundary = (idx == 0 or hay[idx - 1] in ' -_/:.')
+        return (680 if boundary else 560) - idx * 2
+
+    # Check keywords substring match
+    kw = keywords.lower()
+    if kw and q in kw:
+        return 460
+
+    # Multi-token AND match across text + keywords
+    full = f'{hay} {kw}'
+    tokens = q.split()
+    if len(tokens) > 1 and all(t in full for t in tokens):
+        return 520 - len(tokens) * 10
+
+    # Ordered subsequence match on primary title
+    pos = 0
+    gaps = 0
+    first = -1
+    for ch in q:
+        nxt = hay.find(ch, pos)
+        if nxt < 0:
+            return 0
+        if first < 0:
+            first = nxt
+        else:
+            gaps += (nxt - pos)
+        pos = nxt + 1
+    return max(40, 360 - gaps * 8 - first * 4)
+
+
+def parse_desktop_file(path):
+    cp = configparser.ConfigParser(interpolation=None, strict=False)
+    try:
+        cp.read(path, encoding='utf-8')
+    except Exception:
+        return None
+    if 'Desktop Entry' not in cp:
+        return None
+    sec = cp['Desktop Entry']
+    if sec.get('Type', '') != 'Application':
+        return None
+    if sec.get('NoDisplay', '').lower() == 'true' or sec.get('Hidden', '').lower() == 'true':
+        return None
+    name = sec.get('Name', '').strip()
+    exec_cmd = sec.get('Exec', '').strip()
+    if not name or not exec_cmd:
+        return None
+    # Strip FreeDesktop field codes (%f, %F, %u, %U, %i, %c, %k)
+    clean_exec = re.sub(r'\s+%[fFuUdDnNickvm]', '', exec_cmd).strip()
+    return {
+        'id': f'app:{Path(path).name}',
+        'kind': 'app',
+        'title': name,
+        'subtitle': sec.get('GenericName') or sec.get('Comment') or 'Application',
+        'icon': sec.get('Icon', '').strip(),
+        'exec': clean_exec,
+        'terminal': sec.get('Terminal', '').lower() == 'true',
+        'keywords': ' '.join(filter(None, [
+            sec.get('GenericName', ''),
+            sec.get('Keywords', ''),
+            sec.get('Comment', ''),
+            Path(path).stem,
+        ])),
+    }
+
+
+def index_applications():
+    seen = {}
+    dirs = [
+        Path('/usr/share/applications'),
+        Path('/usr/local/share/applications'),
+        Path.home() / '.local/share/applications',
+    ]
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for f in sorted(d.glob('*.desktop')):
+            entry = parse_desktop_file(f)
+            if entry:
+                seen[f.name] = entry
+    return list(seen.values())
+
+
+def list_open_windows():
+    """Return currently open user windows via wmctrl -lpx."""
+    try:
+        res = subprocess.run(['wmctrl', '-lpx'], capture_output=True, text=True, timeout=1.5)
+        if res.returncode != 0:
+            return []
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    items = []
+    for line in res.stdout.splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 5:
+            continue
+        wid, ws, _pid, wm_class, rest = parts
+        if ws == '-1':
+            continue  # sticky desktop / panel
+        # wmctrl puts hostname before title
+        title_parts = rest.split(None, 1)
+        title = title_parts[1].strip() if len(title_parts) > 1 else rest.strip()
+        if not title or 'Mintbook Spotlight' in title:
+            continue
+        app_hint = wm_class.split('.')[-1] if '.' in wm_class else wm_class
+        ws_label = f'Workspace {int(ws) + 1}' if ws.isdigit() else 'Open Window'
+        items.append({
+            'id': f'win:{wid}',
+            'kind': 'window',
+            'title': title,
+            'subtitle': f'{app_hint} · {ws_label}',
+            'wid': wid,
+            'icon': app_hint.lower(),
+            'keywords': f'{app_hint} window switch {ws_label}',
+            'badge': 'Window',
+        })
+    return items
+
+
+def parse_recent_files(xbel_path=None, limit=16):
+    p = Path(xbel_path) if xbel_path else (Path.home() / '.local/share/recently-used.xbel')
+    out = []
+    if not p.exists():
+        return out
+    try:
+        root = ET.parse(p).getroot()
+        bookmarks = root.findall('bookmark')
+        bookmarks.sort(key=lambda b: b.attrib.get('modified', ''), reverse=True)
+        for bm in bookmarks:
+            href = bm.attrib.get('href', '')
+            if not href.startswith('file://'):
+                continue
+            fpath = Path(urllib.parse.unquote(href[7:]))
+            if not fpath.exists():
+                continue
+            out.append({
+                'id': f'file:{fpath}',
+                'kind': 'file',
+                'title': fpath.name,
+                'subtitle': str(fpath.parent).replace(str(Path.home()), '~'),
+                'path': str(fpath),
+                'keywords': f'file recent {fpath.parent.name}',
+                'badge': 'File',
+            })
+            if len(out) >= limit:
+                break
+    except Exception:
+        pass
+    return out
+
+
+def read_text(path, default=''):
+    try:
+        return Path(path).read_text(encoding='utf-8', errors='replace').strip()
+    except OSError:
+        return default
+
+
+def read_vitals(home=None):
+    """Read live MacBook10,1 hardware vitals directly from sysfs/state (<1ms, zero forks)."""
+    # CPU package temp
+    temp_c = None
+    for z in sorted(glob.glob('/sys/class/thermal/thermal_zone*')):
+        if read_text(f'{z}/type') == 'x86_pkg_temp':
+            raw = read_text(f'{z}/temp')
+            if raw.isdigit():
+                temp_c = round(int(raw) / 1000.0)
+                break
+
+    # Battery percentage, status, live wattage & ETA
+    bat_dir = Path('/sys/class/power_supply/BAT0')
+    bat_pct = None
+    watts = None
+    status = read_text(bat_dir / 'status', '')
+    c_now = read_text(bat_dir / 'charge_now')
+    c_full = read_text(bat_dir / 'charge_full')
+    v_now = read_text(bat_dir / 'voltage_now')
+    i_now = read_text(bat_dir / 'current_now')
+    if c_now.isdigit() and c_full.isdigit() and int(c_full) > 0:
+        bat_pct = round(100.0 * int(c_now) / int(c_full))
+    if v_now.isdigit() and i_now.isdigit():
+        watts = (int(v_now) / 1e6) * (abs(int(i_now)) / 1e6)
+
+    # Ambient light lux
+    lux_raw = read_text('/sys/bus/iio/devices/iio:device0/in_illuminance_input')
+    lux = int(lux_raw) if lux_raw.isdigit() else None
+
+    # Active Acoustics profile
+    base = Path(home) if home else Path.home()
+    ac_profile = None
+    ac_cfg = base / '.config/mintbook/acoustics.json'
+    if ac_cfg.exists():
+        try:
+            ac_profile = json.loads(ac_cfg.read_text(encoding='utf-8')).get('profile')
+        except (OSError, ValueError):
+            pass
+
+    parts = []
+    if temp_c is not None:
+        parts.append(f'CPU {temp_c}°C')
+    if watts is not None and watts > 0.2:
+        prefix = '+' if status == 'Charging' else ''
+        parts.append(f'{prefix}{watts:.1f}W')
+    if bat_pct is not None:
+        parts.append(f'Bat {bat_pct}%' + (' ⚡' if status == 'Charging' else ''))
+    if lux is not None:
+        parts.append(f'{lux} lux')
+    if ac_profile:
+        lbl = {'balanced': 'Balanced', 'voice': 'Voice', 'night': 'Late Night', 'bypass': 'Bypass'}.get(ac_profile, ac_profile)
+        parts.append(f'DSP {lbl}')
+    return '  ·  '.join(parts) if parts else 'MacBook10,1 · Mintbook'
+
+
+def detect_appearance():
+    override = os.environ.get('MINTBOOK_PREVIEW_APPEARANCE')
+    if override in ('dark', 'light'):
+        return override
+    try:
+        res = subprocess.run(
+            ['gsettings', 'get', 'org.x.apps.portal', 'color-scheme'],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if res.returncode == 0:
+            v = res.stdout.strip().strip("'\"")
+            if v == 'prefer-dark':
+                return 'dark'
+            if v == 'prefer-light':
+                return 'light'
+    except OSError:
+        pass
+    try:
+        res = subprocess.run(
+            ['gsettings', 'get', 'org.cinnamon.theme', 'name'],
+            capture_output=True, text=True, timeout=1.5,
+        )
+        if res.returncode == 0 and 'dark' in res.stdout.lower():
+            return 'dark'
+    except OSError:
+        pass
+    return 'light'
+
+
+def build_hardware_actions(home=None):
+    """Build live MacBook10,1 hardware & desktop actions with current active badges."""
+    base = Path(home) if home else Path.home()
+    ac_bin = str(base / '.local/bin/macbook10-1-acoustics')
+    sense_bin = str(base / '.local/bin/macbook10-1-sense')
+    sun_bin = str(base / '.local/bin/macbook10-1-sun-theme')
+    snap_bin = str(base / '.local/bin/macbook10-1-snap')
+    drop_bin = str(base / '.local/bin/mintdrop-menu')
+
+    ac_prof = 'balanced'
+    ac_cfg = base / '.config/mintbook/acoustics.json'
+    if ac_cfg.exists():
+        try:
+            ac_prof = json.loads(ac_cfg.read_text(encoding='utf-8')).get('profile', 'balanced')
+        except (OSError, ValueError):
+            pass
+
+    sense_disp = True
+    sense_kbd = True
+    sense_cfg = base / '.config/mintbook/sense.json'
+    if sense_cfg.exists():
+        try:
+            sc = json.loads(sense_cfg.read_text(encoding='utf-8'))
+            sense_disp = bool(sc.get('auto_display', True))
+            sense_kbd = bool(sc.get('auto_keyboard', True))
+        except (OSError, ValueError):
+            pass
+
+    dark_now = (detect_appearance() == 'dark')
+
+    actions = [
+        {
+            'id': 'hw:acoustics-balanced', 'kind': 'hardware', 'glyph': 'audio',
+            'title': 'Acoustics: Balanced',
+            'subtitle': 'MacBook10,1 speaker DSP — rich bass, wide stage, clear vocals',
+            'keywords': 'audio sound speaker dsp bass balanced eq acoustics music',
+            'cmd': [ac_bin, 'profile', 'balanced'],
+            'badge': '● Active' if ac_prof == 'balanced' else 'Audio DSP',
+            'active': ac_prof == 'balanced',
+            'pin': True,
+        },
+        {
+            'id': 'hw:acoustics-voice', 'kind': 'hardware', 'glyph': 'audio',
+            'title': 'Acoustics: Voice & Calls',
+            'subtitle': 'Speech clarity EQ + gentle vocal leveler for meetings & podcasts',
+            'keywords': 'audio sound speaker dsp voice calls speech podcast meeting acoustics',
+            'cmd': [ac_bin, 'profile', 'voice'],
+            'badge': '● Active' if ac_prof == 'voice' else 'Audio DSP',
+            'active': ac_prof == 'voice',
+        },
+        {
+            'id': 'hw:acoustics-night', 'kind': 'hardware', 'glyph': 'audio',
+            'title': 'Acoustics: Late Night',
+            'subtitle': 'Warm Fletcher-Munson loudness + calm dynamic leveling at low volume',
+            'keywords': 'audio sound speaker dsp late night quiet loudness acoustics',
+            'cmd': [ac_bin, 'profile', 'night'],
+            'badge': '● Active' if ac_prof == 'night' else 'Audio DSP',
+            'active': ac_prof == 'night',
+        },
+        {
+            'id': 'hw:acoustics-bypass', 'kind': 'hardware', 'glyph': 'audio',
+            'title': 'Acoustics: Raw Bypass',
+            'subtitle': 'Bit-perfect uncolored CS4208 speaker output for A/B comparison',
+            'keywords': 'audio sound speaker dsp bypass raw off flat acoustics',
+            'cmd': [ac_bin, 'profile', 'bypass'],
+            'badge': '● Active' if ac_prof == 'bypass' else 'Audio DSP',
+            'active': ac_prof == 'bypass',
+        },
+        {
+            'id': 'hw:theme-toggle', 'kind': 'hardware', 'glyph': 'theme',
+            'title': 'Switch to Light Mode' if dark_now else 'Switch to Dark Mode',
+            'subtitle': 'Syncs GTK, Cinnamon shell, XApp portal & Firefox color scheme',
+            'keywords': 'dark light theme mode appearance sun sunset sunrise',
+            'cmd': [sun_bin, 'light' if dark_now else 'dark'],
+            'badge': 'Display',
+            'pin': True,
+        },
+        {
+            'id': 'hw:sense-display', 'kind': 'hardware', 'glyph': 'sense',
+            'title': f'Auto-Brightness: {"Turn Off" if sense_disp else "Turn On"}',
+            'subtitle': 'Mintbook Sense hardware ALS curve (learns F1/F2 personal bias)',
+            'keywords': 'brightness auto als sensor light display sense screen',
+            'cmd': [sense_bin, 'toggle-display'],
+            'badge': '● On' if sense_disp else 'Off',
+            'active': sense_disp,
+        },
+        {
+            'id': 'hw:sense-kbd', 'kind': 'hardware', 'glyph': 'sense',
+            'title': f'Auto Keyboard Backlight: {"Turn Off" if sense_kbd else "Turn On"}',
+            'subtitle': 'Daylight auto-off + 25s typing idle fade for SPI butterfly keys',
+            'keywords': 'keyboard backlight led light auto sense typing',
+            'cmd': [sense_bin, 'toggle-keyboard'],
+            'badge': '● On' if sense_kbd else 'Off',
+            'active': sense_kbd,
+        },
+        {
+            'id': 'hw:night-light', 'kind': 'hardware', 'glyph': 'theme',
+            'title': 'Toggle Night Light',
+            'subtitle': 'Warm evening display color temperature (3500K)',
+            'keywords': 'night light warm color redshift blue display eyes',
+            'action': 'toggle_night_light',
+            'badge': 'Display',
+        },
+        {
+            'id': 'hw:power-saver', 'kind': 'hardware', 'glyph': 'power',
+            'title': 'Power Mode: Power Saver',
+            'subtitle': 'Maximize 7+ hour battery life & keep fanless chassis cool',
+            'keywords': 'power battery saver cool thermal quiet eco energy',
+            'cmd': ['powerprofilesctl', 'set', 'power-saver'],
+            'badge': 'Power',
+        },
+        {
+            'id': 'hw:power-balanced', 'kind': 'hardware', 'glyph': 'power',
+            'title': 'Power Mode: Balanced',
+            'subtitle': 'Default Intel HWP balance_power profile for i7-7Y75',
+            'keywords': 'power balanced default thermal energy',
+            'cmd': ['powerprofilesctl', 'set', 'balanced'],
+            'badge': 'Power',
+        },
+        {
+            'id': 'hw:power-perf', 'kind': 'hardware', 'glyph': 'power',
+            'title': 'Power Mode: Performance',
+            'subtitle': 'Maximum 3.6 GHz turbo responsiveness for builds & heavy work',
+            'keywords': 'power performance fast turbo boost cpu speed',
+            'cmd': ['powerprofilesctl', 'set', 'performance'],
+            'badge': 'Power',
+        },
+        {
+            'id': 'hw:shot-area', 'kind': 'hardware', 'glyph': 'shot',
+            'title': 'Screenshot Selection',
+            'subtitle': 'Cmd+Shift+4 — drag area -> ~/Desktop + Retina thumbnail toast',
+            'keywords': 'screenshot snap capture area selection screen',
+            'cmd': [snap_bin, '--area'],
+            'badge': '⌘⇧4',
+            'pin': True,
+        },
+        {
+            'id': 'hw:shot-full', 'kind': 'hardware', 'glyph': 'shot',
+            'title': 'Screenshot Full Screen',
+            'subtitle': 'Cmd+Shift+3 — full display -> ~/Desktop + thumbnail toast',
+            'keywords': 'screenshot snap capture full screen',
+            'cmd': [snap_bin, '--full'],
+            'badge': '⌘⇧3',
+        },
+        {
+            'id': 'hw:mintdrop', 'kind': 'hardware', 'glyph': 'share',
+            'title': 'Send with Mintdrop',
+            'subtitle': 'LAN & Android Quick Share file and link transfer',
+            'keywords': 'mintdrop quickshare share send airdrop android file',
+            'cmd': [drop_bin],
+            'badge': 'Share',
+        },
+        {
+            'id': 'hw:lock', 'kind': 'hardware', 'glyph': 'power',
+            'title': 'Lock Screen',
+            'subtitle': 'Lock Cinnamon session immediately',
+            'keywords': 'lock screen security screensaver',
+            'cmd': ['cinnamon-screensaver-command', '-l'],
+            'badge': 'System',
+        },
+        {
+            'id': 'hw:sleep', 'kind': 'hardware', 'glyph': 'power',
+            'title': 'Sleep (Suspend)',
+            'subtitle': 'Enter S3 deep sleep (NVMe/Wi-Fi/CS4208 hooks armed)',
+            'keywords': 'sleep suspend s3 standby',
+            'cmd': ['systemctl', 'suspend'],
+            'badge': 'System',
+        },
+    ]
+    return actions
+
+
+def rank_results(query, apps, windows, hw_actions, recent_files, clips, frecency, limit=8):
+    """Unified ranking across all providers. Pure function for fast testing."""
+    q = query.strip()
+    ql = q.lower()
+    out = []
+
+    # Clipboard mode ("cb ..." or "clip ...")
+    if ql == 'cb' or ql == 'clip' or ql.startswith('cb ') or ql.startswith('clip '):
+        sub = q.split(None, 1)[1].strip() if ' ' in q else ''
+        for idx, text in enumerate(clips):
+            sc = fuzzy_score(sub, text) if sub else (900 - idx * 5)
+            if sc > 0:
+                one_line = ' '.join(text.splitlines()).strip()
+                if len(one_line) > 76:
+                    one_line = one_line[:75] + '…'
+                out.append((sc + 1000, {
+                    'id': f'clip:{idx}',
+                    'kind': 'copy',
+                    'glyph': 'clip',
+                    'title': one_line,
+                    'subtitle': f'Clipboard #{idx + 1} · {len(text)} chars · Enter to copy',
+                    'copy_text': text,
+                    'badge': 'Clipboard',
+                }))
+        out.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in out[:limit]]
+
+    # 1. Instant Math / Unit / World Clock (always top when matched!)
+    instant = evaluate_instant(q)
+    if instant:
+        res_title, res_sub, copy_val = instant
+        out.append((5000, {
+            'id': f'instant:{q}',
+            'kind': 'copy',
+            'glyph': 'calc',
+            'title': res_title,
+            'subtitle': res_sub,
+            'copy_text': copy_val,
+            'badge': 'Copy',
+        }))
+
+    # Empty query: curated quick hub (pinned hardware + open windows + top frecency apps)
+    if not q:
+        pinned = [a for a in hw_actions if a.get('pin')]
+        for idx, a in enumerate(pinned[:3]):
+            out.append((950 - idx, a))
+        for idx, w in enumerate(windows[:3]):
+            out.append((850 - idx, w))
+        ranked_apps = sorted(
+            apps,
+            key=lambda a: (frecency.get(a['id'], 0), a['title'].lower() in ('firefox', 'terminal', 'files')),
+            reverse=True,
+        )
+        for idx, a in enumerate(ranked_apps[:4]):
+            out.append((700 - idx, a))
+        out.sort(key=lambda x: x[0], reverse=True)
+        return [item for _, item in out[:limit]]
+
+    # 2. Hardware Hub actions
+    for a in hw_actions:
+        sc = fuzzy_score(q, a['title'], a.get('keywords', ''))
+        if sc > 0:
+            boost = min(140, frecency.get(a['id'], 0) * 18) + (30 if a.get('active') else 0)
+            out.append((sc + boost + 45, a))
+
+    # 3. Live Open Windows
+    for w in windows:
+        sc = fuzzy_score(q, w['title'], w.get('keywords', ''))
+        if sc > 0:
+            out.append((sc + 65, w))
+
+    # 4. Applications
+    for a in apps:
+        sc = fuzzy_score(q, a['title'], a.get('keywords', ''))
+        if sc > 0:
+            boost = min(180, frecency.get(a['id'], 0) * 22)
+            out.append((sc + boost + 30, a))
+
+    # 5. Recent Files
+    for f in recent_files:
+        sc = fuzzy_score(q, f['title'], f.get('keywords', ''))
+        if sc > 0:
+            out.append((sc - 20, f))
+
+    out.sort(key=lambda x: x[0], reverse=True)
+    results = [item for _, item in out[:limit]]
+
+    # 6. Direct URL or ?search fallback
+    if q.startswith('?') and len(q) > 1:
+        term = q[1:].strip()
+        results.insert(0, {
+            'id': 'web:search', 'kind': 'url', 'glyph': 'web',
+            'title': f'Search Web for “{term}”',
+            'subtitle': 'Open in default browser',
+            'url': 'https://duckduckgo.com/?q=' + urllib.parse.quote_plus(term),
+            'badge': 'Web',
+        })
+    elif re.match(r'^(https?://|[a-z0-9-]+\.(com|org|net|io|dev|jp|ai)(/|$))', ql):
+        url = q if q.startswith(('http://', 'https://')) else f'https://{q}'
+        results.insert(0, {
+            'id': f'url:{url}', 'kind': 'url', 'glyph': 'web',
+            'title': f'Open {q}',
+            'subtitle': url,
+            'url': url,
+            'badge': 'URL',
+        })
+    elif not results:
+        results.append({
+            'id': 'web:fallback', 'kind': 'url', 'glyph': 'web',
+            'title': f'Search Web for “{q}”',
+            'subtitle': 'Press Enter to open in Firefox',
+            'url': 'https://duckduckgo.com/?q=' + urllib.parse.quote_plus(q),
+            'badge': 'Web',
+        })
+
+    return results[:limit]
+
+
+def rounded_rect(cr, x, y, w, h, r):
+    r = min(r, w / 2.0, h / 2.0)
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -math.pi / 2.0, 0.0)
+    cr.arc(x + w - r, y + h - r, r, 0.0, math.pi / 2.0)
+    cr.arc(x + r, y + h - r, r, math.pi / 2.0, math.pi)
+    cr.arc(x + r, y + r, r, math.pi, 3.0 * math.pi / 2.0)
+    cr.close_path()
+
+
+def draw_vector_glyph(cr, cx, cy, kind, selected, colors):
+    """Crisp Retina vector icon badges for hardware, math, clipboard, and web rows."""
+    import cairo
+    r = 14.0
+    bg_map = {
+        'audio': (255, 59, 48),
+        'sense': (255, 159, 10),
+        'theme': (94, 92, 230),
+        'power': (48, 209, 88),
+        'shot':  (50, 173, 230),
+        'share': (0, 122, 255),
+        'calc':  (255, 149, 0),
+        'clip':  (175, 82, 222),
+        'web':   (0, 122, 255),
+        'file':  (142, 142, 147),
+        'window': (88, 86, 214),
+    }
+    rgb = bg_map.get(kind, colors['accent'])
+    rounded_rect(cr, cx - r, cy - r, r * 2, r * 2, 7.5)
+    if selected:
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.24)
+    else:
+        cr.set_source_rgba(rgb[0] / 255.0, rgb[1] / 255.0, rgb[2] / 255.0, 0.90)
+    cr.fill()
+
+    cr.save()
+    cr.set_source_rgba(1.0, 1.0, 1.0, 0.96)
+    cr.set_line_width(1.7)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+
+    if kind == 'audio':
+        # Soundwave bars
+        for dx, hh in ((-6, 3.5), (-2, 7.0), (2, 5.0), (6, 3.0)):
+            cr.move_to(cx + dx, cy - hh)
+            cr.line_to(cx + dx, cy + hh)
+        cr.stroke()
+    elif kind == 'sense':
+        # Sun rays
+        cr.arc(cx, cy, 3.6, 0, math.tau)
+        cr.fill()
+        for k in range(8):
+            ang = k * math.pi / 4.0
+            cr.move_to(cx + math.cos(ang) * 5.6, cy + math.sin(ang) * 5.6)
+            cr.line_to(cx + math.cos(ang) * 8.0, cy + math.sin(ang) * 8.0)
+        cr.stroke()
+    elif kind == 'theme':
+        # Half-moon contrast icon
+        cr.arc(cx, cy, 6.2, 0, math.tau)
+        cr.stroke()
+        cr.arc(cx, cy, 6.2, -math.pi / 2, math.pi / 2)
+        cr.fill()
+    elif kind == 'power':
+        # Lightning bolt
+        cr.move_to(cx + 1.5, cy - 7.5)
+        cr.line_to(cx - 4.5, cy + 0.5)
+        cr.line_to(cx + 0.5, cy + 0.5)
+        cr.line_to(cx - 1.5, cy + 7.5)
+        cr.line_to(cx + 4.5, cy - 0.5)
+        cr.line_to(cx - 0.5, cy - 0.5)
+        cr.close_path()
+        cr.fill()
+    elif kind == 'calc':
+        # Equals / math
+        cr.move_to(cx - 5.5, cy - 2.6)
+        cr.line_to(cx + 5.5, cy - 2.6)
+        cr.move_to(cx - 5.5, cy + 2.6)
+        cr.line_to(cx + 5.5, cy + 2.6)
+        cr.stroke()
+    elif kind == 'shot':
+        rounded_rect(cr, cx - 6.5, cy - 4.8, 13.0, 9.6, 2.2)
+        cr.stroke()
+        cr.arc(cx, cy, 2.3, 0, math.tau)
+        cr.fill()
+    elif kind == 'clip':
+        rounded_rect(cr, cx - 5.2, cy - 6.2, 10.4, 12.4, 2.0)
+        cr.stroke()
+        cr.move_to(cx - 2.5, cy - 6.2)
+        cr.line_to(cx + 2.5, cy - 6.2)
+        cr.stroke()
+    elif kind == 'window':
+        rounded_rect(cr, cx - 6.5, cy - 5.2, 13.0, 10.4, 2.2)
+        cr.stroke()
+        cr.move_to(cx - 6.5, cy - 1.8)
+        cr.line_to(cx + 6.5, cy - 1.8)
+        cr.stroke()
+    else:
+        cr.arc(cx, cy, 5.5, 0, math.tau)
+        cr.stroke()
+    cr.restore()
+
+
+def draw_spotlight_card(cr, width, height, shadow, query, results, sel_idx, hover_idx,
+                        vitals, colors, draw_query_text=False, icon_resolver=None, scale=2):
+    """Shared PangoCairo Retina glass renderer for live window & preview capture."""
+    import cairo
+    import gi
+    gi.require_version('Pango', '1.0')
+    gi.require_version('PangoCairo', '1.0')
+    from gi.repository import Pango, PangoCairo
+
+    radius = 18.0
+    x0, y0 = shadow, shadow
+    cw, ch = width - shadow * 2, height - shadow * 2
+
+    # Multi-layer ambient shadow
+    for i in range(6, 0, -1):
+        spread = i * 2.2
+        alpha = 0.045 * (7 - i) / 6.0
+        rounded_rect(cr, x0 - spread * 0.45, y0 + spread * 0.65, cw + spread * 0.9, ch + spread * 0.5, radius + spread * 0.3)
+        cr.set_source_rgba(0, 0, 0, alpha)
+        cr.fill()
+
+    # Main frosted glass surface
+    rounded_rect(cr, x0, y0, cw, ch, radius)
+    grad = cairo.LinearGradient(0, y0, 0, y0 + ch)
+    t = colors['top']
+    b = colors['bottom']
+    grad.add_color_stop_rgba(0.0, t[0] / 255.0, t[1] / 255.0, t[2] / 255.0, t[3])
+    grad.add_color_stop_rgba(1.0, b[0] / 255.0, b[1] / 255.0, b[2] / 255.0, b[3])
+    cr.set_source(grad)
+    cr.fill_preserve()
+
+    # Clip to card for interior chrome
+    cr.save()
+    cr.clip()
+
+    # Subtle bottom vitals footer background
+    footer_h = 30.0
+    fb = colors['footer_bg']
+    cr.rectangle(x0, y0 + ch - footer_h, cw, footer_h)
+    cr.set_source_rgba(fb[0] / 255.0, fb[1] / 255.0, fb[2] / 255.0, fb[3])
+    cr.fill()
+
+    # Header magnifying glass icon
+    fg = colors['fg']
+    mu = colors['muted']
+    hdr_h = 56.0
+    cr.save()
+    cr.set_source_rgba(mu[0] / 255.0, mu[1] / 255.0, mu[2] / 255.0, 0.9)
+    cr.set_line_width(2.0)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    gx, gy = x0 + 28.0, y0 + hdr_h / 2.0 - 1.0
+    cr.arc(gx, gy, 7.2, 0, math.tau)
+    cr.stroke()
+    cr.move_to(gx + 5.2, gy + 5.2)
+    cr.line_to(gx + 9.6, gy + 9.6)
+    cr.stroke()
+    cr.restore()
+
+    # Optional Cairo-drawn query text (for preview PNG or empty placeholder)
+    if draw_query_text or not query:
+        layout = PangoCairo.create_layout(cr)
+        layout.set_font_description(Pango.FontDescription('Ubuntu 14'))
+        if query:
+            layout.set_text(query, -1)
+            cr.set_source_rgb(fg[0] / 255.0, fg[1] / 255.0, fg[2] / 255.0)
+        else:
+            layout.set_text('Spotlight · Apps, Windows, Math, Hardware, cb…', -1)
+            cr.set_source_rgba(mu[0] / 255.0, mu[1] / 255.0, mu[2] / 255.0, 0.72)
+        _, ext = layout.get_pixel_extents()
+        cr.move_to(x0 + 50.0, y0 + (hdr_h - ext.height) / 2.0 - 1.0)
+        PangoCairo.show_layout(cr, layout)
+
+    # Header divider
+    dv = colors['div']
+    cr.set_source_rgba(dv[0] / 255.0, dv[1] / 255.0, dv[2] / 255.0, dv[3])
+    cr.set_line_width(1.0)
+    cr.move_to(x0 + 14.0, y0 + hdr_h + 0.5)
+    cr.line_to(x0 + cw - 14.0, y0 + hdr_h + 0.5)
+    cr.stroke()
+
+    # Result rows
+    row_h = 48.0
+    ry = y0 + hdr_h + 7.0
+    for idx, item in enumerate(results):
+        is_sel = (idx == sel_idx)
+        is_hov = (idx == hover_idx and not is_sel)
+        if is_sel:
+            rounded_rect(cr, x0 + 9.0, ry, cw - 18.0, row_h - 4.0, 10.0)
+            s = colors['sel']
+            cr.set_source_rgba(s[0] / 255.0, s[1] / 255.0, s[2] / 255.0, s[3])
+            cr.fill()
+        elif is_hov:
+            rounded_rect(cr, x0 + 9.0, ry, cw - 18.0, row_h - 4.0, 10.0)
+            hv = colors['hover']
+            cr.set_source_rgba(hv[0] / 255.0, hv[1] / 255.0, hv[2] / 255.0, hv[3])
+            cr.fill()
+
+        # Icon (real GTK app icon or crisp vector glyph)
+        icx, icy = x0 + 34.0, ry + (row_h - 4.0) / 2.0
+        drawn_icon = False
+        if icon_resolver and item.get('icon') and item.get('kind') in ('app', 'window'):
+            surf = icon_resolver(item['icon'], 28, scale)
+            if surf is not None:
+                cr.save()
+                cr.set_source_surface(surf, icx - 14.0, icy - 14.0)
+                cr.paint()
+                cr.restore()
+                drawn_icon = True
+        if not drawn_icon:
+            glyph = item.get('glyph') or item.get('kind', 'app')
+            draw_vector_glyph(cr, icx, icy, glyph, is_sel, colors)
+
+        # Title + Subtitle
+        title_col = colors['sel_fg'] if is_sel else fg
+        sub_col = colors['sel_sub'] if is_sel else mu
+        text_x = x0 + 58.0
+        max_tw = int((cw - 165.0) * Pango.SCALE)
+
+        t_lay = PangoCairo.create_layout(cr)
+        t_lay.set_font_description(Pango.FontDescription('Ubuntu Medium 10.5'))
+        t_lay.set_width(max_tw)
+        t_lay.set_ellipsize(Pango.EllipsizeMode.END)
+        t_lay.set_text(item.get('title', ''), -1)
+        cr.set_source_rgb(title_col[0] / 255.0, title_col[1] / 255.0, title_col[2] / 255.0)
+        cr.move_to(text_x, ry + 5.0)
+        PangoCairo.show_layout(cr, t_lay)
+
+        s_lay = PangoCairo.create_layout(cr)
+        s_lay.set_font_description(Pango.FontDescription('Ubuntu 8.5'))
+        s_lay.set_width(max_tw)
+        s_lay.set_ellipsize(Pango.EllipsizeMode.END)
+        s_lay.set_text(item.get('subtitle', ''), -1)
+        cr.set_source_rgb(sub_col[0] / 255.0, sub_col[1] / 255.0, sub_col[2] / 255.0)
+        cr.move_to(text_x, ry + 24.0)
+        PangoCairo.show_layout(cr, s_lay)
+
+        # Right-side badge pill
+        badge = item.get('badge') or (f'⌘{idx + 1}' if idx < 8 else '')
+        if badge:
+            b_lay = PangoCairo.create_layout(cr)
+            b_lay.set_font_description(Pango.FontDescription('Ubuntu Medium 8'))
+            b_lay.set_text(badge, -1)
+            _, bext = b_lay.get_pixel_extents()
+            bw = bext.width + 14.0
+            bh = 20.0
+            bx = x0 + cw - 18.0 - bw
+            by = ry + (row_h - 4.0 - bh) / 2.0
+            rounded_rect(cr, bx, by, bw, bh, 6.0)
+            if is_sel:
+                cr.set_source_rgba(1.0, 1.0, 1.0, 0.20)
+            elif item.get('active'):
+                ag = colors['active_green']
+                cr.set_source_rgba(ag[0] / 255.0, ag[1] / 255.0, ag[2] / 255.0, 0.18)
+            else:
+                bb = colors['badge_bg']
+                cr.set_source_rgba(bb[0] / 255.0, bb[1] / 255.0, bb[2] / 255.0, bb[3])
+            cr.fill()
+            if is_sel:
+                cr.set_source_rgb(1.0, 1.0, 1.0)
+            elif item.get('active'):
+                ag = colors['active_green']
+                cr.set_source_rgb(ag[0] / 255.0, ag[1] / 255.0, ag[2] / 255.0)
+            else:
+                cr.set_source_rgb(mu[0] / 255.0, mu[1] / 255.0, mu[2] / 255.0)
+            cr.move_to(bx + 7.0, by + (bh - bext.height) / 2.0 - 0.5)
+            PangoCairo.show_layout(cr, b_lay)
+
+        ry += row_h
+
+    # Footer divider + live hardware vitals
+    cr.set_source_rgba(dv[0] / 255.0, dv[1] / 255.0, dv[2] / 255.0, dv[3])
+    cr.set_line_width(1.0)
+    cr.move_to(x0, y0 + ch - footer_h + 0.5)
+    cr.line_to(x0 + cw, y0 + ch - footer_h + 0.5)
+    cr.stroke()
+
+    v_lay = PangoCairo.create_layout(cr)
+    v_lay.set_font_description(Pango.FontDescription('Ubuntu 8'))
+    v_lay.set_text(vitals, -1)
+    _, vext = v_lay.get_pixel_extents()
+    cr.set_source_rgba(mu[0] / 255.0, mu[1] / 255.0, mu[2] / 255.0, 0.92)
+    cr.move_to(x0 + 18.0, y0 + ch - footer_h + (footer_h - vext.height) / 2.0)
+    PangoCairo.show_layout(cr, v_lay)
+
+    h_lay = PangoCairo.create_layout(cr)
+    h_lay.set_font_description(Pango.FontDescription('Ubuntu 7.5'))
+    h_lay.set_text('↵ Open  ·  ⌘1-8 Jump  ·  Esc Close', -1)
+    _, hext = h_lay.get_pixel_extents()
+    cr.set_source_rgba(mu[0] / 255.0, mu[1] / 255.0, mu[2] / 255.0, 0.70)
+    cr.move_to(x0 + cw - 18.0 - hext.width, y0 + ch - footer_h + (footer_h - hext.height) / 2.0)
+    PangoCairo.show_layout(cr, h_lay)
+
+    cr.restore()  # unclip
+
+    # Crisp inner top specular highlight + outer hairline rim
+    ed = colors['edge']
+    rounded_rect(cr, x0 + 0.75, y0 + 0.75, cw - 1.5, ch - 1.5, radius - 0.5)
+    cr.set_source_rgba(ed[0] / 255.0, ed[1] / 255.0, ed[2] / 255.0, ed[3])
+    cr.set_line_width(1.0)
+    cr.stroke()
+
+    rm = colors['rim']
+    rounded_rect(cr, x0 + 0.5, y0 + 0.5, cw - 1.0, ch - 1.0, radius)
+    cr.set_source_rgba(rm[0] / 255.0, rm[1] / 255.0, rm[2] / 255.0, rm[3])
+    cr.set_line_width(1.0)
+    cr.stroke()
+
+
+def run_daemon(show_immediately=False):
+    import cairo
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Pango', '1.0')
+    gi.require_version('PangoCairo', '1.0')
+    from gi.repository import Gtk, Gdk, GLib
+
+    CARD_W = 620
+    SHADOW = 18
+    HDR_H = 56
+    ROW_H = 48
+    FOOTER_H = 30
+
+    class SpotlightDaemon:
+        def __init__(self):
+            self.apps = index_applications()
+            self.apps_mtime = time.monotonic()
+            self.windows = []
+            self.hw_actions = []
+            self.recent = []
+            self.clips = []
+            self.results = []
+            self.sel_idx = 0
+            self.hover_idx = -1
+            self.vitals = read_vitals()
+            self.colors = DARK if detect_appearance() == 'dark' else LIGHT
+            self.frecency = self._load_frecency()
+            self.icon_cache = {}
+            self.icon_theme = Gtk.IconTheme.get_default()
+            self.scale = 2
+
+            self.win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+            self.win.set_title('Mintbook Spotlight')
+            self.win.set_decorated(False)
+            self.win.set_resizable(False)
+            self.win.set_skip_taskbar_hint(True)
+            self.win.set_skip_pager_hint(True)
+            self.win.set_keep_above(True)
+            self.win.set_type_hint(Gdk.WindowTypeHint.DIALOG)
+            self.win.set_app_paintable(True)
+
+            screen = self.win.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual:
+                self.win.set_visual(visual)
+
+            self.overlay = Gtk.Overlay()
+            self.canvas = Gtk.DrawingArea()
+            self.canvas.add_events(
+                Gdk.EventMask.POINTER_MOTION_MASK
+                | Gdk.EventMask.BUTTON_PRESS_MASK
+                | Gdk.EventMask.LEAVE_NOTIFY_MASK
+            )
+            self.canvas.connect('draw', self._on_draw)
+            self.canvas.connect('motion-notify-event', self._on_motion)
+            self.canvas.connect('button-press-event', self._on_click)
+            self.canvas.connect('leave-notify-event', self._on_leave)
+            self.overlay.add(self.canvas)
+
+            # Native Gtk.Entry seamlessly overlaid on the glass search header (full IME support!)
+            self.entry = Gtk.Entry()
+            self.entry.set_has_frame(False)
+            self.entry.set_halign(Gtk.Align.FILL)
+            self.entry.set_valign(Gtk.Align.START)
+            self.entry.set_margin_start(SHADOW + 48)
+            self.entry.set_margin_end(SHADOW + 20)
+            self.entry.set_margin_top(SHADOW + 10)
+            self.entry.set_size_request(CARD_W - 72, 36)
+            self.entry.connect('changed', self._on_query_changed)
+            self.entry.connect('activate', self._on_activate)
+            self.overlay.add_overlay(self.entry)
+
+            self.css_provider = Gtk.CssProvider()
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, self.css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+            self._apply_entry_css()
+
+            self.win.add(self.overlay)
+            self.win.connect('key-press-event', self._on_key_press)
+            self.win.connect('focus-out-event', self._on_focus_out)
+
+            # Passive in-memory clipboard history (zero disk persistence!)
+            self.clipboard = Gtk.Clipboard.get(Gdk.SELECTION_CLIPBOARD)
+            self.clipboard.connect('owner-change', self._on_clipboard_change)
+
+            self._setup_socket()
+
+        def _load_frecency(self):
+            p = paths()['frecency']
+            if p.exists():
+                try:
+                    return json.loads(p.read_text(encoding='utf-8'))
+                except (OSError, ValueError):
+                    pass
+            return {}
+
+        def _bump_frecency(self, item_id):
+            self.frecency[item_id] = int(self.frecency.get(item_id, 0)) + 1
+            p = paths()['frecency']
+            p.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                p.write_text(json.dumps(self.frecency, indent=2) + '\n', encoding='utf-8')
+            except OSError:
+                pass
+
+        def _apply_entry_css(self):
+            fg = self.colors['fg']
+            css = (
+                "entry { background: transparent; border: none; box-shadow: none; "
+                "font-family: Ubuntu, Sans; font-size: 18px; "
+                f"color: rgb({fg[0]}, {fg[1]}, {fg[2]}); "
+                f"caret-color: rgb({self.colors['accent'][0]}, {self.colors['accent'][1]}, {self.colors['accent'][2]}); }}"
+            )
+            self.css_provider.load_from_data(css.encode('utf-8'))
+
+        def _resolve_icon(self, name, size, scale):
+            key = (name, size, scale)
+            if key in self.icon_cache:
+                return self.icon_cache[key]
+            surf = None
+            try:
+                if os.path.isabs(name) and os.path.exists(name):
+                    from gi.repository import GdkPixbuf
+                    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(name, size * scale, size * scale, True)
+                    surf = Gdk.cairo_surface_create_from_pixbuf(pb, scale, None)
+                else:
+                    info = self.icon_theme.lookup_icon_for_scale(name, size, scale, Gtk.IconLookupFlags.FORCE_SIZE)
+                    if info:
+                        pb = info.load_icon()
+                        surf = Gdk.cairo_surface_create_from_pixbuf(pb, scale, None)
+            except Exception:
+                surf = None
+            self.icon_cache[key] = surf
+            return surf
+
+        def _on_clipboard_change(self, clipboard, _event):
+            try:
+                text = clipboard.wait_for_text()
+            except Exception:
+                return
+            if not text:
+                return
+            cleaned = text.strip()
+            if not cleaned or len(cleaned) > 4000:
+                return
+            if cleaned in self.clips:
+                self.clips.remove(cleaned)
+            self.clips.insert(0, cleaned)
+            if len(self.clips) > 25:
+                self.clips = self.clips[:25]
+
+        def _setup_socket(self):
+            sp = socket_path()
+            try:
+                os.unlink(sp)
+            except OSError:
+                pass
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.sock.bind(sp)
+            os.chmod(sp, 0o600)
+            self.sock.listen(8)
+            self.sock.setblocking(False)
+            GLib.io_add_watch(self.sock.fileno(), GLib.IO_IN, self._on_socket_ready)
+
+        def _on_socket_ready(self, _fd, _cond):
+            try:
+                conn, _ = self.sock.accept()
+                data = conn.recv(64).decode('utf-8', errors='ignore').strip()
+                conn.close()
+            except OSError:
+                return True
+            if data == 'show':
+                self.show_palette()
+            elif data == 'hide':
+                self.hide_palette()
+            else:
+                if self.win.get_visible():
+                    self.hide_palette()
+                else:
+                    self.show_palette()
+            return True
+
+        def _resize_to_results(self):
+            n = max(1, len(self.results))
+            ch = HDR_H + 12 + n * ROW_H + FOOTER_H
+            w = CARD_W + SHADOW * 2
+            h = ch + SHADOW * 2
+            self.canvas.set_size_request(w, h)
+            self.win.resize(w, h)
+
+        def _center_on_monitor(self):
+            disp = Gdk.Display.get_default()
+            mon = disp.get_primary_monitor() or disp.get_monitor(0)
+            self.scale = max(1, mon.get_scale_factor())
+            geo = mon.get_geometry()
+            x = geo.x + (geo.width - (CARD_W + SHADOW * 2)) // 2
+            y = geo.y + max(36, int(geo.height * 0.16)) - SHADOW
+            self.win.move(x, y)
+
+        def show_palette(self):
+            self.colors = DARK if detect_appearance() == 'dark' else LIGHT
+            self._apply_entry_css()
+            # Refresh app index at most once every 30s
+            if time.monotonic() - self.apps_mtime > 30.0:
+                self.apps = index_applications()
+                self.apps_mtime = time.monotonic()
+            self.windows = list_open_windows()
+            self.hw_actions = build_hardware_actions()
+            self.recent = parse_recent_files()
+            self.vitals = read_vitals()
+            self.sel_idx = 0
+            self.hover_idx = -1
+            self.entry.set_text('')
+            self._recompute()
+            self._center_on_monitor()
+            self.win.show_all()
+            self.win.present_with_time(Gdk.CURRENT_TIME)
+            self.entry.grab_focus()
+
+        def hide_palette(self):
+            self.win.hide()
+
+        def _recompute(self):
+            q = self.entry.get_text()
+            self.results = rank_results(
+                q, self.apps, self.windows, self.hw_actions,
+                self.recent, self.clips, self.frecency, limit=8,
+            )
+            self.sel_idx = 0 if self.results else -1
+            self._resize_to_results()
+            self.canvas.queue_draw()
+
+        def _on_query_changed(self, _entry):
+            self._recompute()
+
+        def _on_focus_out(self, _win, _ev):
+            self.hide_palette()
+            return False
+
+        def _on_leave(self, _w, _ev):
+            self.hover_idx = -1
+            self.canvas.queue_draw()
+            return False
+
+        def _row_at(self, y):
+            rel = y - (SHADOW + HDR_H + 7.0)
+            if rel < 0:
+                return -1
+            idx = int(rel // ROW_H)
+            return idx if 0 <= idx < len(self.results) else -1
+
+        def _on_motion(self, _w, ev):
+            idx = self._row_at(ev.y)
+            if idx != self.hover_idx:
+                self.hover_idx = idx
+                self.canvas.queue_draw()
+            return False
+
+        def _on_click(self, _w, ev):
+            idx = self._row_at(ev.y)
+            if idx >= 0:
+                self.sel_idx = idx
+                self._execute_selected()
+            return True
+
+        def _on_key_press(self, _win, ev):
+            kv = ev.keyval
+            state = ev.state
+            if kv == Gdk.KEY_Escape:
+                self.hide_palette()
+                return True
+            if kv in (Gdk.KEY_Down, Gdk.KEY_Tab) or (kv == Gdk.KEY_n and (state & Gdk.ModifierType.CONTROL_MASK)):
+                if self.results:
+                    self.sel_idx = (self.sel_idx + 1) % len(self.results)
+                    self.canvas.queue_draw()
+                return True
+            if kv in (Gdk.KEY_Up, Gdk.KEY_ISO_Left_Tab) or (kv == Gdk.KEY_p and (state & Gdk.ModifierType.CONTROL_MASK)):
+                if self.results:
+                    self.sel_idx = (self.sel_idx - 1) % len(self.results)
+                    self.canvas.queue_draw()
+                return True
+            # Alt+1..8 or Super+1..8 instant jump
+            if (state & (Gdk.ModifierType.MOD1_MASK | Gdk.ModifierType.SUPER_MASK)) and Gdk.KEY_1 <= kv <= Gdk.KEY_8:
+                idx = kv - Gdk.KEY_1
+                if idx < len(self.results):
+                    self.sel_idx = idx
+                    self._execute_selected()
+                    return True
+            return False
+
+        def _on_activate(self, _entry):
+            self._execute_selected()
+
+        def _execute_selected(self):
+            if not (0 <= self.sel_idx < len(self.results)):
+                return
+            item = self.results[self.sel_idx]
+            kind = item.get('kind')
+            self.hide_palette()
+
+            if kind in ('app', 'hardware'):
+                self._bump_frecency(item['id'])
+
+            if kind == 'copy':
+                self.clipboard.set_text(item['copy_text'], -1)
+                self.clipboard.store()
+            elif kind == 'window':
+                subprocess.Popen(['wmctrl', '-i', '-a', item['wid']], start_new_session=True)
+            elif kind == 'app':
+                cmd = shlex.split(item['exec'])
+                if item.get('terminal'):
+                    term = shutil.which('gnome-terminal') or shutil.which('x-terminal-emulator') or 'xterm'
+                    cmd = [term, '--'] + cmd
+                subprocess.Popen(cmd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif kind == 'hardware':
+                if item.get('action') == 'toggle_night_light':
+                    cur = subprocess.run(
+                        ['gsettings', 'get', 'org.cinnamon.settings-daemon.plugins.color', 'night-light-enabled'],
+                        capture_output=True, text=True, timeout=2,
+                    ).stdout.strip()
+                    nxt = 'false' if cur == 'true' else 'true'
+                    subprocess.Popen(
+                        ['gsettings', 'set', 'org.cinnamon.settings-daemon.plugins.color', 'night-light-enabled', nxt],
+                        start_new_session=True,
+                    )
+                elif item.get('cmd'):
+                    subprocess.Popen(item['cmd'], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif kind == 'file':
+                subprocess.Popen(['xdg-open', item['path']], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            elif kind == 'url':
+                subprocess.Popen(['xdg-open', item['url']], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def _on_draw(self, widget, cr):
+            cr.set_operator(cairo.OPERATOR_CLEAR)
+            cr.paint()
+            cr.set_operator(cairo.OPERATOR_OVER)
+            alloc = widget.get_allocation()
+            draw_spotlight_card(
+                cr, alloc.width, alloc.height, SHADOW,
+                self.entry.get_text(), self.results, self.sel_idx, self.hover_idx,
+                self.vitals, self.colors, draw_query_text=False,
+                icon_resolver=self._resolve_icon, scale=self.scale,
+            )
+            return False
+
+    daemon = SpotlightDaemon()
+    signal.signal(signal.SIGTERM, lambda *_: Gtk.main_quit())
+    signal.signal(signal.SIGINT, lambda *_: Gtk.main_quit())
+    if show_immediately:
+        GLib.idle_add(daemon.show_palette)
+    Gtk.main()
+
+
+def render_preview(out_path, theme='dark', query='audio'):
+    """Render a crisp 2x Retina preview PNG of Mintbook Spotlight (for docs/PR verification)."""
+    import cairo
+    colors = DARK if theme == 'dark' else LIGHT
+    apps = index_applications()
+    wins = list_open_windows()
+    hw = build_hardware_actions()
+    recent = parse_recent_files()
+    results = rank_results(query, apps, wins, hw, recent, [], {}, limit=6)
+    vitals = read_vitals()
+
+    CARD_W, SHADOW, HDR_H, ROW_H, FOOTER_H = 620, 18, 56, 48, 30
+    w = CARD_W + SHADOW * 2
+    h = HDR_H + 12 + max(1, len(results)) * ROW_H + FOOTER_H + SHADOW * 2
+    scale = 2
+
+    surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w * scale, h * scale)
+    surf.set_device_scale(scale, scale)
+    cr = cairo.Context(surf)
+    # Soft studio backdrop so glass translucency is visible in standalone PNG
+    if theme == 'dark':
+        bg = cairo.LinearGradient(0, 0, w, h)
+        bg.add_color_stop_rgb(0.0, 0.11, 0.13, 0.19)
+        bg.add_color_stop_rgb(1.0, 0.18, 0.14, 0.24)
+    else:
+        bg = cairo.LinearGradient(0, 0, w, h)
+        bg.add_color_stop_rgb(0.0, 0.80, 0.86, 0.94)
+        bg.add_color_stop_rgb(1.0, 0.92, 0.84, 0.88)
+    cr.set_source(bg)
+    cr.paint()
+
+    # Resolve real Retina app icons when GTK display is available
+    icon_resolver = None
+    try:
+        import gi
+        gi.require_version('Gtk', '3.0')
+        from gi.repository import Gtk, Gdk, GdkPixbuf
+        if Gtk.init_check([])[0]:
+            theme_icons = Gtk.IconTheme.get_default()
+
+            def _resolve(name, size, sc):
+                try:
+                    if os.path.isabs(name) and os.path.exists(name):
+                        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(name, size * sc, size * sc, True)
+                        return Gdk.cairo_surface_create_from_pixbuf(pb, sc, None)
+                    info = theme_icons.lookup_icon_for_scale(name, size, sc, Gtk.IconLookupFlags.FORCE_SIZE)
+                    if info:
+                        pb = info.load_icon()
+                        return Gdk.cairo_surface_create_from_pixbuf(pb, sc, None)
+                except Exception:
+                    return None
+                return None
+
+            icon_resolver = _resolve
+    except Exception:
+        icon_resolver = None
+
+    draw_spotlight_card(
+        cr, w, h, SHADOW, query, results, 0, -1,
+        vitals, colors, draw_query_text=True, icon_resolver=icon_resolver, scale=scale,
+    )
+    Path(out_path).parent.mkdir(parents=True, exist_ok=True)
+    surf.write_to_png(str(out_path))
+    print(f'Rendered {theme} Retina Spotlight preview -> {out_path} ({w*scale}x{h*scale})')
+
+
+def send_socket_cmd(cmd='toggle'):
+    sp = socket_path()
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(sp)
+        s.sendall((cmd + '\n').encode('utf-8'))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def compile_trigger(out_bin, src_path=TRIGGER_SRC):
+    out_bin = Path(out_bin)
+    out_bin.parent.mkdir(parents=True, exist_ok=True)
+    cc = shutil.which('gcc') or shutil.which('cc')
+    if not cc:
+        return False
+    tmp = out_bin.with_suffix('.tmp')
+    res = subprocess.run([cc, '-O2', '-Wall', '-Wextra', str(src_path), '-o', str(tmp)], capture_output=True, text=True)
+    if res.returncode != 0:
+        tmp.unlink(missing_ok=True)
+        return False
+    tmp.chmod(0o755)
+    os.replace(tmp, out_bin)
+    return True
+
+
+def parse_gsettings_list(raw):
+    if raw.startswith('@as '):
+        raw = raw[4:]
+    return list(ast.literal_eval(raw))
+
+
+def format_gsettings_list(items):
+    return '[' + ', '.join(repr(x) for x in items) + ']'
+
+
+def link_force(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def install(home=None, enable_live=True):
+    p = paths(home)
+    link_force(Path(__file__).resolve(), p['bin'])
+    compiled = compile_trigger(p['trigger'])
+    cmd_str = str(p['trigger']) if compiled else f"{p['bin']} --toggle"
+
+    p['units'].mkdir(parents=True, exist_ok=True)
+    unit = p['units'] / SERVICE_NAME
+    unit.write_text(
+        "[Unit]\n"
+        "Description=Mintbook Spotlight — instant Retina glass command palette (Cmd+Space)\n"
+        "PartOf=graphical-session.target\n"
+        "After=graphical-session.target\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "Environment=DISPLAY=:0\n"
+        f"ExecStart={p['bin']} daemon\n"
+        "Restart=on-failure\n"
+        "RestartSec=2\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n",
+        encoding='utf-8',
+    )
+
+    if enable_live:
+        cur = parse_gsettings_list(subprocess.run(
+            ['gsettings', 'get', KEYBIND_SCHEMA, 'custom-list'],
+            capture_output=True, text=True, check=True,
+        ).stdout.strip())
+        schema_path = f'{CUSTOM_SCHEMA}:{CUSTOM_PREFIX}/{CUSTOM_ID}/'
+        subprocess.run(['gsettings', 'set', schema_path, 'name', 'Mintbook Spotlight'], check=True)
+        subprocess.run(['gsettings', 'set', schema_path, 'command', cmd_str], check=True)
+        subprocess.run(['gsettings', 'set', schema_path, 'binding', format_gsettings_list([BINDING])], check=True)
+        if CUSTOM_ID not in cur:
+            cur.append(CUSTOM_ID)
+            subprocess.run(['gsettings', 'set', KEYBIND_SCHEMA, 'custom-list', format_gsettings_list(cur)], check=True)
+
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        subprocess.run(['systemctl', '--user', 'enable', '--now', SERVICE_NAME], check=False)
+
+    print('Installed Mintbook Spotlight (Cmd+Space):')
+    print(f"  Trigger : {cmd_str} ({'native C <1ms' if compiled else 'python'})")
+    print(f"  Daemon  : {SERVICE_NAME}")
+    print(f"  Hotkey  : {BINDING}")
+
+
+def uninstall(home=None, enable_live=True):
+    p = paths(home)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'disable', '--now', SERVICE_NAME], check=False)
+        try:
+            cur = parse_gsettings_list(subprocess.run(
+                ['gsettings', 'get', KEYBIND_SCHEMA, 'custom-list'],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip())
+            if CUSTOM_ID in cur:
+                cur = [x for x in cur if x != CUSTOM_ID]
+                subprocess.run(['gsettings', 'set', KEYBIND_SCHEMA, 'custom-list', format_gsettings_list(cur)], check=True)
+        except Exception:
+            pass
+    for target in (p['bin'], p['trigger'], p['units'] / SERVICE_NAME):
+        if target.exists() or target.is_symlink():
+            target.unlink()
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+    print('Uninstalled Mintbook Spotlight.')
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='Mintbook Spotlight — Cmd+Space Retina command palette')
+    ap.add_argument('cmd', nargs='?', choices=('install', 'uninstall', 'daemon', 'status'))
+    ap.add_argument('--toggle', action='store_true')
+    ap.add_argument('--daemon-and-show', action='store_true')
+    ap.add_argument('--render-preview', metavar='PNG')
+    ap.add_argument('--theme', choices=('dark', 'light'), default='dark')
+    ap.add_argument('--query', default='audio')
+    args = ap.parse_args(argv)
+
+    if args.render_preview:
+        render_preview(args.render_preview, theme=args.theme, query=args.query)
+        return 0
+    if args.toggle:
+        if not send_socket_cmd('toggle'):
+            run_daemon(show_immediately=True)
+        return 0
+    if args.daemon_and_show:
+        run_daemon(show_immediately=True)
+        return 0
+    if args.cmd == 'install':
+        install()
+    elif args.cmd == 'uninstall':
+        uninstall()
+    elif args.cmd == 'daemon':
+        run_daemon(show_immediately=False)
+    else:
+        p = paths()
+        svc = subprocess.run(
+            ['systemctl', '--user', 'is-active', SERVICE_NAME],
+            capture_output=True, text=True,
+        ).stdout.strip()
+        sock_ok = os.path.exists(socket_path())
+        print(f"Mintbook Spotlight : {'ACTIVE' if svc == 'active' and sock_ok else 'INACTIVE'} (service={svc or 'none'})")
+        print(f"  Trigger binary   : {p['trigger']} ({'native C' if p['trigger'].exists() else 'missing'})")
+        print(f"  Socket           : {socket_path()} ({'listening' if sock_ok else 'closed'})")
+        print(f"  Vitals           : {read_vitals()}")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,585 @@
+#!/usr/bin/env python3
+"""Mintbook Acoustics — Real-time psychoacoustic speaker DSP for MacBook10,1.
+
+Compiles and manages a native C LADSPA DSP plugin running inside PipeWire's
+user-space filter-chain.service, specifically voiced for the MacBook10,1
+(A1534) CS4208 upward-firing micro-speakers:
+
+  - Sub-bass harmonic synthesizer ("missing fundamental", 45-145 Hz -> 130-360 Hz)
+  - 4th-order Linkwitz-Riley subsonic excursion protection (eliminates buzz)
+  - 5-band aluminum-enclosure parametric EQ (de-box, de-harsh, clarity, air)
+  - Frequency-selective Mid-Side stereo soundstage widener (>280 Hz)
+  - Soft-knee dynamic loudness / vocal leveler + true-peak brickwall limiter
+  - Automatic bypass when 3.5mm headphones, Bluetooth, or HDMI audio is used
+
+Usage:
+  macbook10-1/bin/acoustics install
+  macbook10-1/bin/acoustics profile balanced|voice|night|bypass
+  macbook10-1/bin/acoustics tune [--bass 1.0] [--width 1.32] [--warmth 0.0]
+  macbook10-1/bin/acoustics status [--json]
+  macbook10-1/bin/acoustics watch
+  macbook10-1/bin/acoustics uninstall
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+PLUGIN_SRC = SCRIPT_DIR.parent / 'acoustics' / 'mintbook_acoustics.c'
+
+RAW_SINK = 'alsa_output.pci-0000_00_1f.3.analog-stereo'
+DSP_SINK = 'mintbook_acoustics_sink'
+WATCH_SERVICE = 'macbook10-1-acoustics-watch.service'
+
+PROFILES = {
+    'balanced': (0, 'Balanced', 'Rich, warm, wide Apple-grade daily voicing'),
+    'voice':    (1, 'Voice & Calls', 'Crystal speech clarity for calls & podcasts'),
+    'night':    (2, 'Late Night', 'Fletcher-Munson warmth + calm dynamic leveling'),
+    'bypass':   (3, 'Raw Bypass', 'Bit-perfect dry passthrough for A/B testing'),
+}
+PROFILE_BY_ID = {v[0]: k for k, v in PROFILES.items()}
+
+
+def paths(home=None):
+    base = Path(home) if home else Path.home()
+    return {
+        'so': base / '.local/lib/ladspa/libmintbook_acoustics.so',
+        'pw_conf': base / '.config/pipewire/filter-chain.conf.d/50-macbook10-1-acoustics.conf',
+        'config': base / '.config/mintbook/acoustics.json',
+        'bin': base / '.local/bin/macbook10-1-acoustics',
+        'units': base / '.config/systemd/user',
+    }
+
+
+def default_config():
+    return {
+        'enabled': True,
+        'profile': 'balanced',
+        'bass': 1.0,
+        'width': 1.32,
+        'warmth': 0.0,
+    }
+
+
+def load_config(home=None):
+    cfg = default_config()
+    p = paths(home)['config']
+    if p.exists():
+        try:
+            data = json.loads(p.read_text(encoding='utf-8'))
+            if isinstance(data, dict):
+                cfg.update(data)
+        except (OSError, ValueError):
+            pass
+    if cfg.get('profile') not in PROFILES:
+        cfg['profile'] = 'balanced'
+    return cfg
+
+
+def save_config(cfg, home=None):
+    p = paths(home)['config']
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(cfg, indent=2) + '\n', encoding='utf-8')
+
+
+def render_filter_chain_conf(so_path, cfg):
+    prof_id = float(PROFILES[cfg['profile']][0])
+    bass = float(cfg.get('bass', 1.0))
+    width = float(cfg.get('width', 1.32))
+    warmth = float(cfg.get('warmth', 0.0))
+    return f"""# Managed by macbook10-1/bin/acoustics — MacBook10,1 Speaker Acoustics DSP
+context.modules = [
+    {{ name = libpipewire-module-filter-chain
+        args = {{
+            node.description = "MacBook Speakers (Enhanced)"
+            media.name       = "MacBook Speakers (Enhanced)"
+            filter.graph = {{
+                nodes = [
+                    {{
+                        type   = ladspa
+                        name   = acoustics
+                        plugin = "{so_path}"
+                        label  = mintbook_acoustics
+                        control = {{
+                            "Profile" = {prof_id:.1f}
+                            "Bass"    = {bass:.2f}
+                            "Width"   = {width:.2f}
+                            "Warmth"  = {warmth:.2f}
+                        }}
+                    }}
+                ]
+                inputs  = [ "acoustics:Input L"  "acoustics:Input R" ]
+                outputs = [ "acoustics:Output L" "acoustics:Output R" ]
+            }}
+            capture.props = {{
+                node.name      = "{DSP_SINK}"
+                media.class    = Audio/Sink
+                audio.channels = 2
+                audio.position = [ FL FR ]
+                priority.session = 1050
+            }}
+            playback.props = {{
+                node.name         = "mintbook_acoustics_playback"
+                node.passive      = true
+                audio.channels    = 2
+                audio.position    = [ FL FR ]
+                target.object     = "{RAW_SINK}"
+                stream.dont-remix = true
+            }}
+        }}
+    }}
+]
+"""
+
+
+def compile_plugin(so_path, src_path=PLUGIN_SRC):
+    so_path = Path(so_path)
+    so_path.parent.mkdir(parents=True, exist_ok=True)
+    cc = shutil.which('gcc') or shutil.which('cc')
+    if not cc:
+        raise RuntimeError('C compiler (gcc/cc) not found; install build-essential or gcc')
+    tmp_so = so_path.with_suffix('.so.tmp')
+    cmd = [
+        cc, '-O3', '-march=native', '-ffast-math', '-fPIC', '-shared',
+        '-Wall', '-Wextra', str(src_path), '-lm', '-o', str(tmp_so),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        tmp_so.unlink(missing_ok=True)
+        raise RuntimeError(f'Failed to compile Mintbook Acoustics DSP:\n{res.stderr}')
+    os.replace(tmp_so, so_path)
+    return so_path
+
+
+def find_dsp_node_id():
+    """Return PipeWire node ID of mintbook_acoustics_sink, or None."""
+    try:
+        res = subprocess.run(['pw-dump'], capture_output=True, text=True, timeout=4)
+        if res.returncode != 0:
+            return None
+        objs = json.loads(res.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+    for obj in objs:
+        props = obj.get('info', {}).get('props', {})
+        if props.get('node.name') == DSP_SINK:
+            return obj.get('id')
+    return None
+
+
+def push_live_params(cfg):
+    """Apply profile & tuning live to running PipeWire filter-chain with zero dropout."""
+    node_id = find_dsp_node_id()
+    if node_id is None:
+        return False
+    prof_id = float(PROFILES[cfg['profile']][0])
+    bass = float(cfg.get('bass', 1.0))
+    width = float(cfg.get('width', 1.32))
+    warmth = float(cfg.get('warmth', 0.0))
+    param = (
+        '{ params = [ '
+        f'"acoustics:Profile" {prof_id:.1f} '
+        f'"acoustics:Bass" {bass:.2f} '
+        f'"acoustics:Width" {width:.2f} '
+        f'"acoustics:Warmth" {warmth:.2f} '
+        '] }'
+    )
+    res = subprocess.run(
+        ['pw-cli', 'set-param', str(node_id), 'Props', param],
+        capture_output=True, text=True, timeout=3,
+    )
+    return res.returncode == 0
+
+
+def parse_sink_active_port(pactl_sinks_text, sink_name=RAW_SINK):
+    """Extract Active Port name for a specific sink from `pactl list sinks`."""
+    in_sink = False
+    for line in pactl_sinks_text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith('Name:'):
+            in_sink = (stripped.split(':', 1)[1].strip() == sink_name)
+        elif in_sink and stripped.startswith('Active Port:'):
+            return stripped.split(':', 1)[1].strip()
+    return None
+
+
+def get_audio_routing_state():
+    """Inspect default sink, available sinks, and internal CS4208 active port."""
+    try:
+        def_sink = subprocess.run(
+            ['pactl', 'get-default-sink'], capture_output=True, text=True, timeout=3,
+        ).stdout.strip()
+        sinks_short = subprocess.run(
+            ['pactl', 'list', 'short', 'sinks'], capture_output=True, text=True, timeout=3,
+        ).stdout.splitlines()
+        sink_names = [ln.split('\t')[1] for ln in sinks_short if '\t' in ln]
+        sinks_full = subprocess.run(
+            ['pactl', 'list', 'sinks'], capture_output=True, text=True, timeout=3,
+        ).stdout
+        active_port = parse_sink_active_port(sinks_full, RAW_SINK)
+        return def_sink, sink_names, active_port
+    except (OSError, subprocess.TimeoutExpired):
+        return '', [], None
+
+
+def desired_default_sink(current_default, available_sinks, raw_active_port, enabled=True):
+    """Pure policy function deciding whether default sink should auto-switch.
+
+    - Never hijacks Bluetooth, USB-C HDMI, or other external sinks.
+    - If 3.5mm headphones are plugged in (`analog-output-headphones`), switches
+      from DSP_SINK back to RAW_SINK so headphones receive bit-perfect audio.
+    - If internal speakers (`analog-output-speaker`) are active and enabled,
+      switches from RAW_SINK to DSP_SINK.
+    """
+    if not available_sinks:
+        return None
+    has_dsp = DSP_SINK in available_sinks
+    has_raw = RAW_SINK in available_sinks
+    if current_default not in (DSP_SINK, RAW_SINK):
+        return None
+
+    if raw_active_port == 'analog-output-headphones':
+        if current_default == DSP_SINK and has_raw:
+            return RAW_SINK
+        return None
+
+    if raw_active_port == 'analog-output-speaker':
+        if enabled and has_dsp and current_default == RAW_SINK:
+            return DSP_SINK
+        if not enabled and has_raw and current_default == DSP_SINK:
+            return RAW_SINK
+    return None
+
+
+def get_sink_volume_pct(sink_name):
+    """Return integer volume percentage (0..150) for a sink, or None."""
+    try:
+        out = subprocess.run(
+            ['pactl', 'get-sink-volume', sink_name],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        m = re.search(r'(\d+)%', out)
+        return int(m.group(1)) if m else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def get_sink_mute(sink_name):
+    try:
+        out = subprocess.run(
+            ['pactl', 'get-sink-mute', sink_name],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        return 'yes' in out.lower()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def transfer_volume_for_switch(from_sink, to_sink, set_from_unity=False):
+    """Preserve perceived loudness atomically when switching between raw and DSP sinks."""
+    vol = get_sink_volume_pct(from_sink)
+    muted = get_sink_mute(from_sink)
+    if vol is not None and (to_sink == RAW_SINK or vol < 98):
+        subprocess.run(['pactl', 'set-sink-volume', to_sink, f'{vol}%'], check=False, timeout=3)
+        subprocess.run(['pactl', 'set-sink-mute', to_sink, '1' if muted else '0'], check=False, timeout=3)
+    if set_from_unity:
+        subprocess.run(['pactl', 'set-sink-mute', from_sink, '0'], check=False, timeout=3)
+        subprocess.run(['pactl', 'set-sink-volume', from_sink, '100%'], check=False, timeout=3)
+
+
+def switch_default_and_move_streams(target_sink, preserve_from=None):
+    if preserve_from == RAW_SINK and target_sink == DSP_SINK:
+        # Match DSP sink volume to user's current level FIRST, then switch, then raise raw sink to unity
+        vol = get_sink_volume_pct(RAW_SINK)
+        muted = get_sink_mute(RAW_SINK)
+        if vol is not None and vol < 98:
+            subprocess.run(['pactl', 'set-sink-volume', DSP_SINK, f'{vol}%'], check=False, timeout=3)
+            subprocess.run(['pactl', 'set-sink-mute', DSP_SINK, '1' if muted else '0'], check=False, timeout=3)
+    elif preserve_from == DSP_SINK and target_sink == RAW_SINK:
+        transfer_volume_for_switch(DSP_SINK, RAW_SINK, set_from_unity=False)
+
+    subprocess.run(['pactl', 'set-default-sink', target_sink], check=False, timeout=3)
+    try:
+        out = subprocess.run(
+            ['pactl', 'list', 'short', 'sink-inputs'],
+            capture_output=True, text=True, timeout=3,
+        ).stdout
+        info = None
+        for line in out.splitlines():
+            parts = line.split('\t')
+            if parts and parts[0].isdigit():
+                if target_sink == DSP_SINK:
+                    if info is None:
+                        info = subprocess.run(
+                            ['pactl', 'list', 'sink-inputs'],
+                            capture_output=True, text=True, timeout=3,
+                        ).stdout
+                    if f'Sink Input #{parts[0]}' in info:
+                        blk = info.split(f'Sink Input #{parts[0]}', 1)[1].split('Sink Input #', 1)[0]
+                        if 'mintbook_acoustics_playback' in blk:
+                            continue
+                subprocess.run(
+                    ['pactl', 'move-sink-input', parts[0], target_sink],
+                    check=False, timeout=3,
+                )
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    if preserve_from == RAW_SINK and target_sink == DSP_SINK:
+        subprocess.run(['pactl', 'set-sink-mute', RAW_SINK, '0'], check=False, timeout=3)
+        subprocess.run(['pactl', 'set-sink-volume', RAW_SINK, '100%'], check=False, timeout=3)
+
+
+def reconcile_routing(home=None):
+    cfg = load_config(home)
+    cur, sinks, port = get_audio_routing_state()
+    target = desired_default_sink(cur, sinks, port, enabled=bool(cfg.get('enabled', True)))
+    if target:
+        # When switching to headphones, let WirePlumber keep headphone volume instead of copying speaker vol
+        preserve = cur if (port != 'analog-output-headphones') else None
+        switch_default_and_move_streams(target, preserve_from=preserve)
+        return target
+    # If already on DSP_SINK with speakers active, ensure raw CS4208 isn't stuck attenuated below unity
+    if cur == DSP_SINK and port == 'analog-output-speaker':
+        raw_vol = get_sink_volume_pct(RAW_SINK)
+        dsp_vol = get_sink_volume_pct(DSP_SINK)
+        if raw_vol is not None and dsp_vol is not None and raw_vol < 98 and dsp_vol >= 98:
+            # First-time handoff: move raw attenuation onto DSP sink, set raw to 100%
+            subprocess.run(['pactl', 'set-sink-volume', DSP_SINK, f'{raw_vol}%'], check=False, timeout=3)
+            subprocess.run(['pactl', 'set-sink-volume', RAW_SINK, '100%'], check=False, timeout=3)
+    return None
+
+
+def watch_loop(home=None):
+    """Event-driven PipeWire/PulseAudio watcher (0.0% idle CPU)."""
+    stop = False
+
+    def _handle(_sig, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, _handle)
+    signal.signal(signal.SIGINT, _handle)
+
+    # Initial sync once PipeWire filter-chain node settles
+    for _ in range(10):
+        if find_dsp_node_id() is not None:
+            break
+        time.sleep(0.3)
+    cfg = load_config(home)
+    push_live_params(cfg)
+    reconcile_routing(home)
+
+    while not stop:
+        proc = subprocess.Popen(
+            ['pactl', 'subscribe'],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                if stop:
+                    break
+                if "'change' on sink" in line or "'new' on sink" in line or "'change' on card" in line:
+                    cfg = load_config(home)
+                    push_live_params(cfg)
+                    reconcile_routing(home)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if not stop:
+            time.sleep(2.0)
+
+
+def link_force(src, dst):
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    if dst.exists() or dst.is_symlink():
+        dst.unlink()
+    dst.symlink_to(src)
+
+
+def install(home=None, enable_live=True):
+    p = paths(home)
+    cfg = load_config(home)
+    cfg['enabled'] = True
+    save_config(cfg, home)
+
+    compile_plugin(p['so'])
+    p['pw_conf'].parent.mkdir(parents=True, exist_ok=True)
+    p['pw_conf'].write_text(render_filter_chain_conf(p['so'], cfg), encoding='utf-8')
+    link_force(Path(__file__).resolve(), p['bin'])
+
+    p['units'].mkdir(parents=True, exist_ok=True)
+    unit_file = p['units'] / WATCH_SERVICE
+    unit_file.write_text(
+        "[Unit]\n"
+        "Description=Mintbook Acoustics speaker auto-routing & headphone bypass watcher\n"
+        "After=pipewire.service pipewire-pulse.service filter-chain.service\n"
+        "Wants=filter-chain.service\n\n"
+        "[Service]\n"
+        "Type=simple\n"
+        f"ExecStart={p['bin']} watch\n"
+        "Restart=on-failure\n"
+        "RestartSec=2\n\n"
+        "[Install]\n"
+        "WantedBy=default.target\n",
+        encoding='utf-8',
+    )
+
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        subprocess.run(['systemctl', '--user', 'restart', 'filter-chain.service'], check=False)
+        for _ in range(15):
+            if find_dsp_node_id() is not None:
+                break
+            time.sleep(0.2)
+        push_live_params(cfg)
+        reconcile_routing(home)
+        subprocess.run(['systemctl', '--user', 'enable', '--now', WATCH_SERVICE], check=False)
+
+    print(f"Installed Mintbook Acoustics ({PROFILES[cfg['profile']][1]}):")
+    print(f"  LADSPA DSP : {p['so']}")
+    print(f"  PipeWire   : {p['pw_conf']}")
+    print(f"  Watcher    : {WATCH_SERVICE} (auto-bypasses on headphones/HDMI/BT)")
+
+
+def uninstall(home=None, enable_live=True):
+    p = paths(home)
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'disable', '--now', WATCH_SERVICE], check=False)
+        cur, sinks, _ = get_audio_routing_state()
+        if cur == DSP_SINK and RAW_SINK in sinks:
+            switch_default_and_move_streams(RAW_SINK, preserve_from=DSP_SINK)
+    for key in ('pw_conf', 'so', 'bin'):
+        if p[key].exists() or p[key].is_symlink():
+            p[key].unlink()
+    unit_file = p['units'] / WATCH_SERVICE
+    if unit_file.exists():
+        unit_file.unlink()
+    if enable_live:
+        subprocess.run(['systemctl', '--user', 'daemon-reload'], check=False)
+        subprocess.run(['systemctl', '--user', 'restart', 'filter-chain.service'], check=False)
+    print('Uninstalled Mintbook Acoustics and restored raw CS4208 speaker output.')
+
+
+def set_profile(name, home=None, enable_live=True):
+    key = name.strip().lower()
+    if key in ('raw', 'off', 'flat'):
+        key = 'bypass'
+    elif key in ('late-night', 'late_night', 'latenight'):
+        key = 'night'
+    if key not in PROFILES:
+        raise SystemExit(f"Unknown profile '{name}'. Choose: {', '.join(PROFILES)}")
+
+    cfg = load_config(home)
+    cfg['profile'] = key
+    save_config(cfg, home)
+    p = paths(home)
+    if p['so'].exists():
+        p['pw_conf'].parent.mkdir(parents=True, exist_ok=True)
+        p['pw_conf'].write_text(render_filter_chain_conf(p['so'], cfg), encoding='utf-8')
+    if enable_live:
+        ok = push_live_params(cfg)
+        reconcile_routing(home)
+        if not ok:
+            subprocess.run(['systemctl', '--user', 'restart', 'filter-chain.service'], check=False)
+    label, desc = PROFILES[key][1], PROFILES[key][2]
+    print(f'Acoustics profile -> {label} ({desc})')
+
+
+def tune(bass=None, width=None, warmth=None, home=None, enable_live=True):
+    cfg = load_config(home)
+    if bass is not None:
+        cfg['bass'] = max(0.0, min(1.5, float(bass)))
+    if width is not None:
+        cfg['width'] = max(0.5, min(1.8, float(width)))
+    if warmth is not None:
+        cfg['warmth'] = max(-6.0, min(6.0, float(warmth)))
+    save_config(cfg, home)
+    p = paths(home)
+    if p['so'].exists():
+        p['pw_conf'].write_text(render_filter_chain_conf(p['so'], cfg), encoding='utf-8')
+    if enable_live:
+        push_live_params(cfg)
+    print(f"Tuned: bass={cfg['bass']:.2f} width={cfg['width']:.2f} warmth={cfg['warmth']:+.1f} dB")
+
+
+def status_data(home=None):
+    p = paths(home)
+    cfg = load_config(home)
+    node_id = find_dsp_node_id()
+    cur_sink, sinks, port = get_audio_routing_state()
+    prof_key = cfg['profile']
+    _, prof_label, prof_desc = PROFILES[prof_key]
+    return {
+        'installed': p['so'].exists() and p['pw_conf'].exists(),
+        'node_id': node_id,
+        'active': cur_sink == DSP_SINK and node_id is not None and prof_key != 'bypass',
+        'bypassed_for_port': (port == 'analog-output-headphones'),
+        'active_port': port or 'unknown',
+        'default_sink': cur_sink or 'unknown',
+        'profile': prof_key,
+        'profile_label': prof_label,
+        'profile_desc': prof_desc,
+        'bass': cfg['bass'],
+        'width': cfg['width'],
+        'warmth': cfg['warmth'],
+    }
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description='Mintbook Acoustics — MacBook10,1 speaker DSP')
+    sub = ap.add_subparsers(dest='cmd')
+
+    sub.add_parser('install', help='Compile DSP plugin, configure PipeWire, and start watcher')
+    sub.add_parser('uninstall', help='Remove DSP plugin, PipeWire config, and watcher')
+    sub.add_parser('watch', help='Run event-driven headphone/external-sink auto-bypass watcher')
+
+    sp_prof = sub.add_parser('profile', help='Switch acoustic profile live (zero dropout)')
+    sp_prof.add_argument('name', help='balanced | voice | night | bypass')
+
+    sp_tune = sub.add_parser('tune', help='Adjust psychoacoustic bass, stereo width, and warmth')
+    sp_tune.add_argument('--bass', type=float, help='Harmonic bass mix (0.0..1.5, default 1.0)')
+    sp_tune.add_argument('--width', type=float, help='Upper-band stereo width (0.5..1.8, default 1.32)')
+    sp_tune.add_argument('--warmth', type=float, help='Warmth tilt in dB (-6.0..+6.0, default 0.0)')
+
+    sp_stat = sub.add_parser('status', help='Show acoustics engine status')
+    sp_stat.add_argument('--json', action='store_true', dest='as_json')
+
+    args = ap.parse_args(argv)
+    if args.cmd == 'install':
+        install()
+    elif args.cmd == 'uninstall':
+        uninstall()
+    elif args.cmd == 'watch':
+        watch_loop()
+    elif args.cmd == 'profile':
+        set_profile(args.name)
+    elif args.cmd == 'tune':
+        tune(args.bass, args.width, args.warmth)
+    else:
+        st = status_data()
+        if getattr(args, 'as_json', False):
+            print(json.dumps(st, indent=2))
+        else:
+            state = 'ACTIVE' if st['active'] else ('HEADPHONE BYPASS' if st['bypassed_for_port'] else 'INACTIVE')
+            print(f"Mintbook Acoustics : {state}")
+            print(f"  Profile          : {st['profile_label']} ({st['profile']})")
+            print(f"  Tuning           : bass={st['bass']:.2f} · width={st['width']:.2f} · warmth={st['warmth']:+.1f} dB")
+            print(f"  PipeWire node    : {st['node_id'] or 'not loaded'} ({DSP_SINK})")
+            print(f"  Default sink     : {st['default_sink']} (CS4208 port: {st['active_port']})")
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
