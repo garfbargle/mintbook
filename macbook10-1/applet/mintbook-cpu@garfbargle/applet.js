@@ -45,6 +45,25 @@ function findPkgTempPath() {
   return null;
 }
 
+function findPalmTempPath() {
+  try {
+    let dir = Gio.File.new_for_path('/sys/devices/platform/applesmc.768');
+    let en = dir.enumerate_children('standard::name', Gio.FileQueryInfoFlags.NONE, null);
+    let info;
+    while ((info = en.next_file(null)) !== null) {
+      let name = info.get_name();
+      if (!name.endsWith('_label')) continue;
+      let lbl = readFileText(`/sys/devices/platform/applesmc.768/${name}`);
+      if (lbl && lbl.trim() === 'Ts0P') {
+        return `/sys/devices/platform/applesmc.768/${name.replace('_label', '_input')}`;
+      }
+    }
+  } catch (e) {
+    // ignore missing applesmc
+  }
+  return null;
+}
+
 function readPkgTempC(path) {
   if (!path) return null;
   let raw = readFileText(path);
@@ -52,6 +71,19 @@ function readPkgTempC(path) {
   let v = parseInt(raw.trim(), 10);
   if (isNaN(v) || v <= 0) return null;
   return Math.round(v / 1000);
+}
+
+function readPowerLabel() {
+  let vRaw = readFileText('/sys/class/power_supply/BAT0/voltage_now');
+  let iRaw = readFileText('/sys/class/power_supply/BAT0/current_now');
+  let st = (readFileText('/sys/class/power_supply/BAT0/status') || '').trim();
+  if (!vRaw || !iRaw) return null;
+  let v = parseInt(vRaw.trim(), 10);
+  let a = Math.abs(parseInt(iRaw.trim(), 10));
+  if (isNaN(v) || isNaN(a)) return null;
+  let w = (v / 1e6) * (a / 1e6);
+  if (w < 0.2) return st === 'Full' ? 'AC' : null;
+  return st === 'Charging' ? `+${w.toFixed(1)}W` : `${w.toFixed(1)}W`;
 }
 
 function readCpuStat() {
@@ -105,6 +137,7 @@ class MintbookCpuApplet extends Applet.Applet {
     this._pct = 0;
     this._prevStat = readCpuStat();
     this._tempPath = findPkgTempPath();
+    this._palmPath = findPalmTempPath();
     this._tickCount = 0;
     this._sampling = false;
     this._timerId = 0;
@@ -220,10 +253,13 @@ class MintbookCpuApplet extends Applet.Applet {
 
   _updateTooltip() {
     let tempC = readPkgTempC(this._tempPath);
-    let head = tempC !== null
-      ? `CPU ${Math.round(this._pct)}% · ${tempC}°C`
-      : `CPU ${Math.round(this._pct)}%`;
-    let lines = [head];
+    let palmC = readPkgTempC(this._palmPath);
+    let pwr = readPowerLabel();
+    let parts = [`CPU ${Math.round(this._pct)}%`];
+    if (tempC !== null) parts.push(`${tempC}°C`);
+    if (palmC !== null) parts.push(`Palm ${palmC}°C`);
+    if (pwr) parts.push(pwr);
+    let lines = [parts.join(' · ')];
     for (let i = 0; i < this._top.length; i++) {
       let p = this._top[i];
       lines.push(`• ${p.name}  ${p.label}`);

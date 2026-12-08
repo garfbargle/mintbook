@@ -21,7 +21,10 @@ Unlike the [MacBook8,1 (2015 · XFCE)](../macbook8-1/README.md) setup, **MacBook
 | **USB-C HDMI audio** | USB-C DP-to-HDMI hubs (e.g. Anker `CS52xx` bridges) report `ext_flag=0` in EDID block 0 even when a valid CEA-861 HDMI audio block exists at DDC bytes 128–255, leaving `eld_valid=0` and hiding HDMI in Sound | [`bin/hdmi-edid-fix`](bin/hdmi-edid-fix) + [`90-macbook10-1-hdmi-edid.rules`](config/udev/90-macbook10-1-hdmi-edid.rules) + [`macbook10-1-hdmi-edid.service`](config/systemd/macbook10-1-hdmi-edid.service) auto-repair the hidden CEA-861 block via debugfs `edid_override` on boot/hotplug and reset cleanly on disconnect |
 | **FaceTime HD webcam** | Broadcom `14e4:1570` (`03:00.0`) has no in-tree V4L2 driver | [`bin/camera-install`](bin/camera-install) extracts firmware `5.60.0` + `1675_01XX.dat` setfile, installs upstream `patjak/facetimehd` via DKMS (848×588 @ 30 fps with active VT-d IOMMU), and protects S3 sleep |
 | **JIS → US typing** | Tiny JIS spacebar and narrow 1u Backspace | [`bin/jis-keys`](bin/jis-keys) maps `英数` (102) & `かな` (101) → `space`, `¥` (132) → `BackSpace` (Right Shift untouched) |
-| **CPU graph** | Want at-a-glance view of which processes are taking up CPU | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + top-process hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
+| **CPU & power graph** | Want at-a-glance view of CPU, thermals, and power | Native Cinnamon applet [`mintbook-cpu@garfbargle`](applet/mintbook-cpu@garfbargle/) with app-colored stacked bands, live CPU °C + Apple SMC palm-rest °C + live wattage hover tooltip, and glass [`cpu-menu`](bin/cpu-menu) popup |
+| **Speaker acoustics DSP** | Miniature CS4208 micro-speakers sound thin/harsh on raw PCM and clip/buzz at high volume | [`bin/acoustics`](bin/acoustics) + [`acoustics/mintbook_acoustics.c`](acoustics/mintbook_acoustics.c) compile a native C LADSPA DSP (`0.54%` of 1 core) inside PipeWire `filter-chain.service`: sub-bass harmonic synthesis ("missing fundamental"), 24 dB/oct subsonic protection, 5-band A1534 enclosure EQ, >280 Hz M/S stereo widener, soft-knee leveler & brickwall limiter, live zero-dropout profiles (`Balanced`/`Voice`/`Late Night`/`Bypass`), and automatic bypass on headphones/HDMI/Bluetooth |
+| **Ambient light & keyboard** | Hardware `acpi-als` light sensor is unused; screen brightness stays static and keyboard LEDs stay lit in daylight & idle | [`bin/sense`](bin/sense) drives `acpi_video0` (90 steps) and `spi::kbd_backlight` (255 steps) silently via `logind` D-Bus (zero root, zero OSD spam): Weber-Fechner perceptual auto-brightness that learns manual F1/F2 offsets, plus daylight auto-off and 25s typing-idle fade for keyboard LEDs |
+| **Instant Spotlight (`Cmd+Space`)** | No instant universal launcher / command palette on Cinnamon | [`bin/spotlight`](bin/spotlight) + native C `<1.4ms` socket trigger [`spotlight/spotlight_trigger.c`](spotlight/spotlight_trigger.c) open a pre-warmed Retina glass command palette for open windows, apps, offline math/unit/world-clock conversions, in-RAM clipboard history (`cb`), recent files, live Mintbook hardware controls (Acoustics/Sense/Theme/Power), and a live hardware vitals footer |
 | **Quick Share (`mintdrop`)** | Native LAN + Android Quick Share file & link sharing with zero idle daemon | [`bin/mintdrop-install`](bin/mintdrop-install) arms systemd socket `:8771`, Nemo right-click **"Send with Mintdrop"**, and panel icon [`mintbook-drop@garfbargle`](applet/mintbook-drop@garfbargle/) |
 | **Screenshots** | MacBook keyboards have no `Print` key, and Cinnamon's `gnome-screenshot --area` pops up a modal Save dialog whose clipboard clears on close | [`bin/screenshot-keys`](bin/screenshot-keys) + [`bin/snap`](bin/snap) + [`bin/snap-toast`](bin/snap-toast) bind `Cmd+Shift+3/4/5` to silent `~/Desktop` capture (+ `Ctrl` for clipboard) with a bottom-right Retina thumbnail toast, right-click Copy/Open/Trash, and persistent X11 clipboard |
 | **Auto Light / Dark** | No built-in sunrise/sunset theme switching on Cinnamon | [`bin/sun-theme`](bin/sun-theme) computes exact local sunrise/sunset offline (NOAA math) and switches GTK, Cinnamon shell, and portal color-scheme in sync |
@@ -55,6 +58,15 @@ macbook10-1/bin/sun-theme install
 
 # 7. Firefox hardware video decoding (disables software AV1, keeps hardware VP9/H.264)
 macbook10-1/bin/firefox-video
+
+# 8. Mintbook Acoustics (native C psychoacoustic speaker DSP + headphone auto-bypass)
+macbook10-1/bin/acoustics install
+
+# 9. Mintbook Sense (hardware ALS auto-brightness + daylight/idle keyboard backlight)
+macbook10-1/bin/sense install
+
+# 10. Mintbook Spotlight (instant Cmd+Space Retina glass command palette & hardware hub)
+macbook10-1/bin/spotlight install
 ```
 
 ### System fixes (root via `sudo` or GUI `pkexec`)
@@ -85,6 +97,10 @@ Log out once for palm rejection (`libinput` quirk) and `MOZ_USE_XINPUT2=1` smoot
 
 ```bash
 macbook10-1/bin/doctor                  # read-only health check (no sudo)
+macbook10-1/bin/acoustics status        # show active DSP profile, PipeWire node & port
+macbook10-1/bin/acoustics profile voice # live zero-dropout switch: balanced|voice|night|bypass
+macbook10-1/bin/sense status            # show live ALS lux, display bias & keyboard LED state
+macbook10-1/bin/spotlight status        # show Cmd+Space daemon, C trigger & live vitals
 macbook10-1/bin/camera-diag --capture   # FaceTime HD driver/firmware + 5-frame capture test
 macbook10-1/bin/sun-theme status        # show today's sunrise/sunset & active Light/Dark mode
 macbook10-1/bin/sleep-report arm        # arm before closing lid to measure overnight S3 drain
@@ -102,6 +118,9 @@ macbook10-1/bin/jis-keys revert
 macbook10-1/bin/touchpad-feel --revert
 macbook10-1/bin/screenshot-keys --revert
 macbook10-1/bin/sun-theme uninstall
+macbook10-1/bin/acoustics uninstall
+macbook10-1/bin/sense uninstall
+macbook10-1/bin/spotlight uninstall
 macbook10-1/bin/cpu-applet-install --uninstall
 macbook10-1/bin/mintdrop-install --revert
 macbook10-1/bin/firefox-video --undo
