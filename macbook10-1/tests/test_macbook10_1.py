@@ -507,5 +507,110 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
         self.assertIn('SUBSYSTEM=="drm"', udev)
 
 
+class WifiAndNvmeStabilityTests(unittest.TestCase):
+    def test_wifi_stability_configs_disable_powersave_and_roam(self):
+        nm_conf = (
+            ROOT / 'config/NetworkManager/99-macbook10-1-wifi-powersave-off.conf'
+        ).read_text(encoding='utf-8')
+        self.assertIn('[connection]', nm_conf)
+        self.assertIn('wifi.powersave = 2', nm_conf)
+
+        brcm_conf = (
+            ROOT / 'config/modprobe.d/macbook10-1-brcmfmac.conf'
+        ).read_text(encoding='utf-8')
+        self.assertIn('options brcmfmac roamoff=1', brcm_conf)
+
+    def test_system_install_nvme_apst_grub_add_and_remove_idempotent(self):
+        installer = ROOT / 'bin/system-install'
+        with tempfile.TemporaryDirectory() as tmp:
+            grub = Path(tmp) / 'grub'
+            grub.write_text(
+                '# comment mentioning nvme_core.default_ps_max_latency_us=0\n'
+                'GRUB_DEFAULT=0\n'
+                'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"\n'
+                'GRUB_CMDLINE_LINUX=""\n',
+                encoding='utf-8',
+            )
+            update_log = Path(tmp) / 'update-grub.log'
+            fake_update = Path(tmp) / 'update-grub'
+            fake_update.write_text(
+                f'#!/bin/sh\necho called >> "{update_log}"\n',
+                encoding='utf-8',
+            )
+            fake_update.chmod(0o755)
+            env = dict(os.environ)
+            env['MACBOOK10_1_GRUB_FILE'] = str(grub)
+            env['MACBOOK10_1_UPDATE_GRUB'] = str(fake_update)
+            env['MACBOOK10_1_TEST_SOURCE'] = '1'
+
+            def run_fn(fn_name):
+                return subprocess.run(
+                    ['bash', '-c', f'source "{installer}" && {fn_name}'],
+                    env=env, capture_output=True, text=True, check=True,
+                )
+
+            # First add updates GRUB and calls update-grub once
+            run_fn('add_nvme_apst_param')
+            text1 = grub.read_text(encoding='utf-8')
+            self.assertIn(
+                'GRUB_CMDLINE_LINUX_DEFAULT="quiet splash nvme_core.default_ps_max_latency_us=0"',
+                text1,
+            )
+            self.assertEqual(len(update_log.read_text(encoding='utf-8').splitlines()), 1)
+
+            # Second add is idempotent and does not call update-grub again
+            run_fn('add_nvme_apst_param')
+            self.assertEqual(grub.read_text(encoding='utf-8'), text1)
+            self.assertEqual(len(update_log.read_text(encoding='utf-8').splitlines()), 1)
+
+            # Remove strips only from GRUB_CMDLINE_LINUX_DEFAULT, preserves comment and other args
+            run_fn('remove_nvme_apst_param')
+            text2 = grub.read_text(encoding='utf-8')
+            self.assertIn('GRUB_CMDLINE_LINUX_DEFAULT="quiet splash"', text2)
+            self.assertIn('# comment mentioning nvme_core.default_ps_max_latency_us=0', text2)
+            self.assertEqual(len(update_log.read_text(encoding='utf-8').splitlines()), 2)
+
+            # Second remove is a no-op
+            run_fn('remove_nvme_apst_param')
+            self.assertEqual(len(update_log.read_text(encoding='utf-8').splitlines()), 2)
+
+    def test_system_install_nvme_apst_grub_empty_cmdline(self):
+        installer = ROOT / 'bin/system-install'
+        with tempfile.TemporaryDirectory() as tmp:
+            grub = Path(tmp) / 'grub'
+            grub.write_text('GRUB_CMDLINE_LINUX_DEFAULT=""\n', encoding='utf-8')
+            fake_update = Path(tmp) / 'update-grub'
+            fake_update.write_text('#!/bin/sh\nexit 0\n', encoding='utf-8')
+            fake_update.chmod(0o755)
+            env = dict(os.environ)
+            env['MACBOOK10_1_GRUB_FILE'] = str(grub)
+            env['MACBOOK10_1_UPDATE_GRUB'] = str(fake_update)
+            env['MACBOOK10_1_TEST_SOURCE'] = '1'
+
+            subprocess.run(
+                ['bash', '-c', f'source "{installer}" && add_nvme_apst_param'],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(
+                grub.read_text(encoding='utf-8').strip(),
+                'GRUB_CMDLINE_LINUX_DEFAULT="nvme_core.default_ps_max_latency_us=0"',
+            )
+            subprocess.run(
+                ['bash', '-c', f'source "{installer}" && remove_nvme_apst_param'],
+                env=env, capture_output=True, text=True, check=True,
+            )
+            self.assertEqual(
+                grub.read_text(encoding='utf-8').strip(),
+                'GRUB_CMDLINE_LINUX_DEFAULT=""',
+            )
+
+    def test_doctor_includes_wifi_and_nvme_apst_checks(self):
+        mod = load_script('doctor_mod', ROOT / 'bin' / 'doctor')
+        rows = mod.collect_checks()
+        names = {(sec, name) for sec, name, _, _ in rows}
+        self.assertIn(('Sleep', 'NVMe APST disabled'), names)
+        self.assertIn(('Wireless', 'Wi-Fi stability (BCM4350)'), names)
+
+
 if __name__ == '__main__':
     unittest.main()
