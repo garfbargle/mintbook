@@ -3,9 +3,13 @@
 #   1. Palm rejection: /etc/libinput/local-overrides.quirks
 #   2. Wake/sleep:     NVMe d3cold_allowed=0 boot service + systemd-sleep hook
 #                      (also recovers Broadcom brcmfmac Wi-Fi after resume)
-#   3. Zram swap:      /etc/systemd/zram-generator.conf (zstd, ram/2)
-#   4. Login HiDPI:    enable-hidpi=on in /etc/lightdm/slick-greeter.conf
-#   5. Helper pkgs:    libinput-tools, xdotool, systemd-zram-generator
+#   3. Wi-Fi & NVMe:   disable BCM4350 Wi-Fi powersave + roamoff=1 (prevents PSM
+#                      watchdog stalls / msgbuf DMA skb corruption), and set
+#                      nvme_core.default_ps_max_latency_us=0 in GRUB (prevents
+#                      Apple S3X NVMe controller drop during shutdown/idle)
+#   4. Zram swap:      /etc/systemd/zram-generator.conf (zstd, ram/2)
+#   5. Login HiDPI:    enable-hidpi=on in /etc/lightdm/slick-greeter.conf
+#   6. Helper pkgs:    libinput-tools, xdotool, systemd-zram-generator
 #
 # Run with root (e.g., `sudo macbook10-1/bin/system-install` or via `pkexec`).
 # Undo: `sudo macbook10-1/bin/system-install --uninstall`
@@ -33,8 +37,69 @@ THERMAL_MOD_DST="/etc/modules-load.d/macbook10-1-thermal.conf"
 THERMAL_DROPIN_SRC="$ROOT_DIR/config/systemd/thermald-wait-sensors.conf"
 THERMAL_DROPIN_DST="/etc/systemd/system/thermald.service.d/10-wait-sensors.conf"
 
+NM_WIFI_PS_SRC="$ROOT_DIR/config/NetworkManager/zz-macbook10-1-wifi-powersave-off.conf"
+NM_WIFI_PS_DST="/etc/NetworkManager/conf.d/zz-macbook10-1-wifi-powersave-off.conf"
+NM_WIFI_PS_OLD="/etc/NetworkManager/conf.d/99-macbook10-1-wifi-powersave-off.conf"
+
+BRCM_MOD_SRC="$ROOT_DIR/config/modprobe.d/macbook10-1-brcmfmac.conf"
+BRCM_MOD_DST="/etc/modprobe.d/macbook10-1-brcmfmac.conf"
+
 GREETER_CONF="/etc/lightdm/slick-greeter.conf"
 NVME_SYSFS="/sys/bus/pci/devices/0000:01:00.0/d3cold_allowed"
+NVME_APST_SYSFS="/sys/module/nvme_core/parameters/default_ps_max_latency_us"
+GRUB_FILE="${MACBOOK10_1_GRUB_FILE:-/etc/default/grub}"
+UPDATE_GRUB="${MACBOOK10_1_UPDATE_GRUB:-update-grub}"
+NVME_APST_PARAM="nvme_core.default_ps_max_latency_us=0"
+NVME_APST_REGEX='nvme_core\.default_ps_max_latency_us=0'
+
+add_nvme_apst_param() {
+  if [ ! -f "$GRUB_FILE" ]; then
+    echo "    skipping GRUB edit ($GRUB_FILE not found)"
+    return 0
+  fi
+  if grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*\b'"$NVME_APST_REGEX"'\b' "$GRUB_FILE"; then
+    echo "    $NVME_APST_PARAM already present in $GRUB_FILE"
+    return 0
+  fi
+  cp -a "$GRUB_FILE" "$GRUB_FILE.bak.$(date +%Y%m%d-%H%M%S)"
+  sed -i -E 's|^(GRUB_CMDLINE_LINUX_DEFAULT=")(.*)(")|\1\2 '"$NVME_APST_PARAM"'\3|' "$GRUB_FILE"
+  sed -i -E 's|^(GRUB_CMDLINE_LINUX_DEFAULT=") +|\1|' "$GRUB_FILE"
+  echo "    added $NVME_APST_PARAM to $GRUB_FILE"
+  grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB_FILE"
+  "$UPDATE_GRUB"
+}
+
+remove_nvme_apst_param() {
+  if [ ! -f "$GRUB_FILE" ]; then
+    return 0
+  fi
+  if grep -qE '^GRUB_CMDLINE_LINUX_DEFAULT=.*\b'"$NVME_APST_REGEX"'\b' "$GRUB_FILE"; then
+    cp -a "$GRUB_FILE" "$GRUB_FILE.bak.$(date +%Y%m%d-%H%M%S)"
+    sed -i -E '/^GRUB_CMDLINE_LINUX_DEFAULT=/{ s/\b'"$NVME_APST_REGEX"'\b//g; s/  +/ /g; s/^(GRUB_CMDLINE_LINUX_DEFAULT=") +/\1/; s/ +"$/"/; }' "$GRUB_FILE"
+    echo "    removed $NVME_APST_PARAM from $GRUB_FILE"
+    grep -E '^GRUB_CMDLINE_LINUX_DEFAULT=' "$GRUB_FILE"
+    "$UPDATE_GRUB"
+  fi
+}
+
+disable_live_wifi_powersave() {
+  local iface dev
+  for iface in /sys/class/net/wl*; do
+    [ -e "$iface" ] || continue
+    dev=$(basename "$iface")
+    if command -v iw >/dev/null 2>&1; then
+      iw dev "$dev" set power_save off 2>/dev/null || true
+    elif command -v iwconfig >/dev/null 2>&1; then
+      iwconfig "$dev" power off 2>/dev/null || true
+    elif [ -x /sbin/iwconfig ]; then
+      /sbin/iwconfig "$dev" power off 2>/dev/null || true
+    fi
+  done
+}
+
+if [ "${MACBOOK10_1_TEST_SOURCE:-0}" = "1" ]; then
+  return 0 2>/dev/null || exit 0
+fi
 
 if [ "$(id -u)" -ne 0 ]; then
   echo "ERROR: run as root (sudo or pkexec)." >&2
@@ -91,9 +156,25 @@ do_install() {
     echo "    $NVME_SYSFS = $(cat "$NVME_SYSFS")"
   fi
 
+  echo "==> Disabling NVMe APST ($NVME_APST_PARAM)"
+  if [ -w "$NVME_APST_SYSFS" ]; then
+    echo 0 > "$NVME_APST_SYSFS"
+    echo "    $NVME_APST_SYSFS = $(cat "$NVME_APST_SYSFS")"
+  fi
+  add_nvme_apst_param
+
   echo "==> Installing systemd-sleep NVMe + Wi-Fi recovery hook -> $SLEEP_HOOK_DST"
   install -d -m 755 /usr/lib/systemd/system-sleep
   install -m 755 "$SLEEP_HOOK_SRC" "$SLEEP_HOOK_DST"
+
+  echo "==> Installing Broadcom BCM4350 Wi-Fi stability configs"
+  install -d -m 755 /etc/NetworkManager/conf.d /etc/modprobe.d
+  rm -f "$NM_WIFI_PS_OLD"
+  install -m 644 "$NM_WIFI_PS_SRC" "$NM_WIFI_PS_DST"
+  install -m 644 "$BRCM_MOD_SRC" "$BRCM_MOD_DST"
+  systemctl reload NetworkManager.service 2>/dev/null \
+    || systemctl restart NetworkManager.service || true
+  disable_live_wifi_powersave
 
   echo "==> Installing zram swap config -> $ZRAM_DST"
   install -m 644 "$ZRAM_SRC" "$ZRAM_DST"
@@ -112,7 +193,7 @@ do_install() {
   echo "==> Enabling HiDPI in $GREETER_CONF"
   enable_greeter_hidpi
 
-  echo "Done. Log out once for Xorg/libinput to apply palm rejection."
+  echo "Done. Reboot once for brcmfmac roamoff=1 and GRUB NVMe APST changes (and log out for libinput)."
 }
 
 do_uninstall() {
@@ -121,13 +202,16 @@ do_uninstall() {
   systemctl disable --now macbook10-1-nvme-sleep.service 2>/dev/null || true
   rm -f "$NVME_SVC_DST"
   rm -f "$SLEEP_HOOK_DST"
+  rm -f "$NM_WIFI_PS_DST" "$NM_WIFI_PS_OLD" "$BRCM_MOD_DST"
+  systemctl reload NetworkManager.service 2>/dev/null || true
+  remove_nvme_apst_param
   systemctl stop systemd-zram-setup@zram0.service 2>/dev/null || true
   rm -f "$ZRAM_DST"
   rm -f "$THERMAL_MOD_DST" "$THERMAL_DROPIN_DST"
   rmdir /etc/systemd/system/thermald.service.d 2>/dev/null || true
   revert_greeter_hidpi
   systemctl daemon-reload
-  echo "Reverted. Log out once for Xorg/libinput to reload."
+  echo "Reverted. Reboot once for GRUB/brcmfmac defaults to take effect."
 }
 
 case "${1:-}" in

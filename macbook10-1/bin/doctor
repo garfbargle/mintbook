@@ -93,6 +93,22 @@ def collect_checks():
     add('Sleep', 'NVMe d3cold_allowed', PASS if d3cold == '0' else FAIL,
         f'0000:01:00.0 d3cold_allowed={d3cold or "missing"} (want 0)')
 
+    apst_live = read_text('/sys/module/nvme_core/parameters/default_ps_max_latency_us')
+    grub_text = read_text('/etc/default/grub')
+    apst_grub = bool(re.search(
+        r'(?m)^GRUB_CMDLINE_LINUX_DEFAULT=.*\bnvme_core\.default_ps_max_latency_us=0\b',
+        grub_text,
+    ))
+    if apst_live == '0' and apst_grub:
+        add('Sleep', 'NVMe APST disabled', PASS,
+            'default_ps_max_latency_us=0 (live + GRUB)')
+    elif apst_grub:
+        add('Sleep', 'NVMe APST disabled', WARN,
+            f'live={apst_live or "?"} · configured in GRUB (reboot to apply)')
+    else:
+        add('Sleep', 'NVMe APST disabled', WARN,
+            f'default_ps_max_latency_us={apst_live or "?"} (run sudo macbook10-1/bin/system-install)')
+
     svc_exists = os.path.exists('/etc/systemd/system/macbook10-1-nvme-sleep.service')
     hook_exists = os.access('/usr/lib/systemd/system-sleep/macbook10-1-sleep', os.X_OK)
     add('Sleep', 'Boot service & sleep hook',
@@ -150,7 +166,27 @@ def collect_checks():
     else:
         add('Camera', 'FaceTime HD (14e4:1570)', WARN, 'not installed (run macbook10-1/bin/camera-install)')
 
-    # --- Bluetooth ---
+    # --- Wireless (Wi-Fi & Bluetooth) ---
+    nm_ps = read_text('/etc/NetworkManager/conf.d/zz-macbook10-1-wifi-powersave-off.conf')
+    nm_ps_ok = bool(re.search(r'(?m)^\s*wifi\.powersave\s*=\s*2\b', nm_ps))
+    brcm_conf = read_text('/etc/modprobe.d/macbook10-1-brcmfmac.conf')
+    roamoff_ok = bool(re.search(r'(?m)^\s*options\s+brcmfmac\b.*\broamoff=1\b', brcm_conf))
+    wl_devs = sorted(os.path.basename(p) for p in glob.glob('/sys/class/net/wl*'))
+    pm_live = None
+    if wl_devs:
+        iwcfg = '/sbin/iwconfig' if os.path.exists('/sbin/iwconfig') else 'iwconfig'
+        rc_iw, iw_out, _ = run_cmd([iwcfg, wl_devs[0]])
+        if rc_iw == 0:
+            m_pm = re.search(r'Power Management:(on|off)', iw_out)
+            if m_pm:
+                pm_live = m_pm.group(1)
+    wifi_ok = nm_ps_ok and roamoff_ok and pm_live != 'on'
+    pm_note = f' · live power_save={pm_live}' if pm_live else ''
+    add('Wireless', 'Wi-Fi stability (BCM4350)', PASS if wifi_ok else WARN,
+        f'powersave-off={"yes" if nm_ps_ok else "no"}, roamoff={"yes" if roamoff_ok else "no"}{pm_note}'
+        if (nm_ps_ok or roamoff_ok)
+        else f'run sudo macbook10-1/bin/system-install{pm_note}')
+
     hci_exists = os.path.exists('/sys/class/bluetooth/hci0')
     rc_hci, hci_out, _ = run_cmd(['hciconfig', 'hci0'])
     bd_m = re.search(r'BD Address:\s*([0-9A-Fa-f:]{17})', hci_out) if rc_hci == 0 else None
