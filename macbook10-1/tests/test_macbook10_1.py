@@ -509,9 +509,10 @@ class ScreenshotAndSunThemeTests(unittest.TestCase):
 
 class WifiAndNvmeStabilityTests(unittest.TestCase):
     def test_wifi_stability_configs_disable_powersave_and_roam(self):
-        nm_conf = (
-            ROOT / 'config/NetworkManager/99-macbook10-1-wifi-powersave-off.conf'
-        ).read_text(encoding='utf-8')
+        nm_path = ROOT / 'config/NetworkManager/zz-macbook10-1-wifi-powersave-off.conf'
+        # Must sort lexicographically after Ubuntu/Mint's default-wifi-powersave-on.conf
+        self.assertGreater(nm_path.name, 'default-wifi-powersave-on.conf')
+        nm_conf = nm_path.read_text(encoding='utf-8')
         self.assertIn('[connection]', nm_conf)
         self.assertIn('wifi.powersave = 2', nm_conf)
 

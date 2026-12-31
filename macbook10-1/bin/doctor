@@ -167,7 +167,7 @@ def collect_checks():
         add('Camera', 'FaceTime HD (14e4:1570)', WARN, 'not installed (run macbook10-1/bin/camera-install)')
 
     # --- Wireless (Wi-Fi & Bluetooth) ---
-    nm_ps = read_text('/etc/NetworkManager/conf.d/99-macbook10-1-wifi-powersave-off.conf')
+    nm_ps = read_text('/etc/NetworkManager/conf.d/zz-macbook10-1-wifi-powersave-off.conf')
     nm_ps_ok = bool(re.search(r'(?m)^\s*wifi\.powersave\s*=\s*2\b', nm_ps))
     brcm_conf = read_text('/etc/modprobe.d/macbook10-1-brcmfmac.conf')
     roamoff_ok = bool(re.search(r'(?m)^\s*options\s+brcmfmac\b.*\broamoff=1\b', brcm_conf))

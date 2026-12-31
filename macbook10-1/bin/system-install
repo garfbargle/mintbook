@@ -37,8 +37,9 @@ THERMAL_MOD_DST="/etc/modules-load.d/macbook10-1-thermal.conf"
 THERMAL_DROPIN_SRC="$ROOT_DIR/config/systemd/thermald-wait-sensors.conf"
 THERMAL_DROPIN_DST="/etc/systemd/system/thermald.service.d/10-wait-sensors.conf"
 
-NM_WIFI_PS_SRC="$ROOT_DIR/config/NetworkManager/99-macbook10-1-wifi-powersave-off.conf"
-NM_WIFI_PS_DST="/etc/NetworkManager/conf.d/99-macbook10-1-wifi-powersave-off.conf"
+NM_WIFI_PS_SRC="$ROOT_DIR/config/NetworkManager/zz-macbook10-1-wifi-powersave-off.conf"
+NM_WIFI_PS_DST="/etc/NetworkManager/conf.d/zz-macbook10-1-wifi-powersave-off.conf"
+NM_WIFI_PS_OLD="/etc/NetworkManager/conf.d/99-macbook10-1-wifi-powersave-off.conf"
 
 BRCM_MOD_SRC="$ROOT_DIR/config/modprobe.d/macbook10-1-brcmfmac.conf"
 BRCM_MOD_DST="/etc/modprobe.d/macbook10-1-brcmfmac.conf"
@@ -168,6 +169,7 @@ do_install() {
 
   echo "==> Installing Broadcom BCM4350 Wi-Fi stability configs"
   install -d -m 755 /etc/NetworkManager/conf.d /etc/modprobe.d
+  rm -f "$NM_WIFI_PS_OLD"
   install -m 644 "$NM_WIFI_PS_SRC" "$NM_WIFI_PS_DST"
   install -m 644 "$BRCM_MOD_SRC" "$BRCM_MOD_DST"
   systemctl reload NetworkManager.service 2>/dev/null \
@@ -200,7 +202,7 @@ do_uninstall() {
   systemctl disable --now macbook10-1-nvme-sleep.service 2>/dev/null || true
   rm -f "$NVME_SVC_DST"
   rm -f "$SLEEP_HOOK_DST"
-  rm -f "$NM_WIFI_PS_DST" "$BRCM_MOD_DST"
+  rm -f "$NM_WIFI_PS_DST" "$NM_WIFI_PS_OLD" "$BRCM_MOD_DST"
   systemctl reload NetworkManager.service 2>/dev/null || true
   remove_nvme_apst_param
   systemctl stop systemd-zram-setup@zram0.service 2>/dev/null || true
